@@ -1,0 +1,283 @@
+package com.shivapeddi.simpbook.composeapp.ledger
+
+import androidx.compose.runtime.Immutable
+
+@Immutable
+enum class LedgerLanguage(
+    val code: String,
+    val shortBadge: String,
+    val nativeLabel: String,
+    val sampleVoiceHint: String
+) {
+    ENGLISH(
+        code = "en",
+        shortBadge = "EN",
+        nativeLabel = "English",
+        sampleVoiceHint = "\"Ravi paid 200 rupees\" or \"Ravi 500 udhaar\""
+    ),
+    HINDI(
+        code = "hi",
+        shortBadge = "हिं",
+        nativeLabel = "हिंदी",
+        sampleVoiceHint = "\"रवि के खाते में 500 रुपये उधार लिखो\""
+    ),
+    TELUGU(
+        code = "te",
+        shortBadge = "తె",
+        nativeLabel = "తెలుగు",
+        sampleVoiceHint = "\"రవి ఖాతాలో 500 రూపాయలు అప్పు రాయి\""
+    )
+}
+
+@Immutable
+enum class LedgerAccountType {
+    CUSTOMER,
+    SUPPLIER
+}
+
+@Immutable
+enum class LedgerTransactionType(val increasesBalance: Boolean) {
+    CREDIT_GIVEN(true),
+    PAYMENT_RECEIVED(false),
+    SUPPLIER_PURCHASE(true),
+    SUPPLIER_PAYMENT(false)
+}
+
+@Immutable
+enum class LedgerSyncStatus {
+    PENDING,
+    SYNCED,
+    FAILED
+}
+
+/**
+ * Individual product/line item inside an expanded transaction record.
+ */
+@Immutable
+data class TransactionLineItem(
+    val index: Int,
+    val name: String,
+    val quantity: String = "",
+    val pricePaise: Long? = null,
+    val formattedPrice: String? = null
+)
+
+/**
+ * Editable draft item used when creating itemized transactions in the Manual Entry sheet.
+ */
+@Immutable
+data class DraftLineItem(
+    val id: String,
+    val name: String = "",
+    val quantity: String = "",
+    val priceRupeesInput: String = ""
+)
+
+/**
+ * Presentation model for a single chronological ledger transaction line.
+ * All monetary amounts come directly from the deterministic integer-paise domain engine.
+ */
+@Immutable
+data class TransactionRecordUi(
+    val id: String,
+    val accountId: String,
+    val type: LedgerTransactionType,
+    val typeShortLabel: String,
+    val typeFullLabel: String,
+    val amountPaise: Long,
+    val formattedAmount: String,
+    val runningBalancePaise: Long,
+    val formattedRunningBalance: String,
+    val formattedDate: String,
+    val rawDescription: String,
+    val categoryTitle: String,
+    val collapsedDescription: String,
+    val items: List<TransactionLineItem>,
+    val isBackdated: Boolean,
+    val isReversedByCorrection: Boolean,
+    val isCorrectionEntry: Boolean,
+    val correctionReason: String?,
+    val voiceTranscript: String?,
+    val syncStatus: LedgerSyncStatus
+)
+
+/**
+ * Presentation model for one dedicated Customer or Supplier ruled ledger page.
+ */
+@Immutable
+data class LedgerAccountPageUi(
+    val id: String,
+    val pageNumber: Int,
+    val name: String,
+    val phoneNumber: String,
+    val villageOrNotes: String,
+    val accountType: LedgerAccountType,
+    val openingBalancePaise: Long,
+    val formattedOpeningBalance: String,
+    val formattedCreatedDate: String,
+    val netBalancePaise: Long,
+    val formattedNetBalanceAbs: String,
+    val balanceStatusLabel: String,
+    val formattedTotalAdditions: String,
+    val formattedTotalReductions: String,
+    val activeTransactionCount: Int,
+    val transactions: List<TransactionRecordUi>
+)
+
+@Immutable
+data class LedgerAuditLogUi(
+    val id: String,
+    val actionType: String,
+    val summary: String,
+    val formattedTimestamp: String
+)
+
+@Immutable
+data class LedgerSyncItemUi(
+    val id: String,
+    val entityType: String,
+    val idempotencyKey: String,
+    val payloadPreview: String,
+    val status: LedgerSyncStatus,
+    val statusLabel: String
+)
+
+@Immutable
+sealed interface VoiceListeningUiState {
+    data object Idle : VoiceListeningUiState
+    data class Listening(val partialTranscript: String) : VoiceListeningUiState
+    data object Processing : VoiceListeningUiState
+}
+
+@Immutable
+data class VoiceProposalUi(
+    val rawTranscript: String,
+    val matchedAccountId: String?,
+    val suggestedAccountName: String,
+    val suggestedAccountType: LedgerAccountType,
+    val transactionType: LedgerTransactionType,
+    val amountPaise: Long,
+    val initialAmountRupeesText: String,
+    val itemDescription: String,
+    val transactionDateEpochMs: Long,
+    val isBackdated: Boolean,
+    val confidenceNote: String,
+    val spokenConfirmationPrompt: String,
+    val idempotencyKey: String
+)
+
+@Immutable
+data class FeedbackBannerUi(
+    val title: String,
+    val body: String,
+    val isWarningOrError: Boolean = false
+)
+
+@Immutable
+sealed interface LedgerOverlayUi {
+    data object None : LedgerOverlayUi
+    data object AccountDirectory : LedgerOverlayUi
+    data class CreateAccount(
+        val prefilledName: String = "",
+        val prefilledType: LedgerAccountType = LedgerAccountType.CUSTOMER
+    ) : LedgerOverlayUi
+    data class ManualEntry(
+        val accountId: String,
+        val defaultType: LedgerTransactionType
+    ) : LedgerOverlayUi
+    data class ConfirmVoiceProposal(
+        val proposal: VoiceProposalUi
+    ) : LedgerOverlayUi
+    data class CorrectEntry(
+        val accountId: String,
+        val transaction: TransactionRecordUi
+    ) : LedgerOverlayUi
+    data class AuditHistory(
+        val accountId: String,
+        val accountName: String,
+        val pageNumber: Int
+    ) : LedgerOverlayUi
+    data object SyncQueue : LedgerOverlayUi
+    data object Settings : LedgerOverlayUi
+}
+
+@Immutable
+data class LedgerScreenUiState(
+    val isLoading: Boolean = true,
+    val shopName: String = "",
+    val language: LedgerLanguage = LedgerLanguage.ENGLISH,
+    val isPinEnabled: Boolean = false,
+    val isPinLocked: Boolean = false,
+    val isVoiceResponseEnabled: Boolean = true,
+    val pages: List<LedgerAccountPageUi> = emptyList(),
+    val currentPageIndex: Int = 0,
+    val directorySearchQuery: String = "",
+    val directoryFilterType: LedgerAccountType? = null,
+    val activeAuditLogs: List<LedgerAuditLogUi> = emptyList(),
+    val syncQueue: List<LedgerSyncItemUi> = emptyList(),
+    val pendingSyncCount: Int = 0,
+    val voiceState: VoiceListeningUiState = VoiceListeningUiState.Idle,
+    val feedbackBanner: FeedbackBannerUi? = null,
+    val activeOverlay: LedgerOverlayUi = LedgerOverlayUi.None,
+    val isDebugBuild: Boolean = false
+) {
+    val currentPage: LedgerAccountPageUi?
+        get() = pages.getOrNull(currentPageIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0)))
+}
+
+/**
+ * Callback bridge connecting the shared Compose Multiplatform UI to the host platform ViewModel.
+ */
+@Immutable
+data class LedgerCallbacks(
+    val onSelectPage: (Int) -> Unit = {},
+    val onJumpToAccount: (String) -> Unit = {},
+    val onSelectLanguage: (LedgerLanguage) -> Unit = {},
+    val onToggleVoiceResponse: (Boolean) -> Unit = {},
+    val onOpenOverlay: (LedgerOverlayUi) -> Unit = {},
+    val onCloseOverlay: () -> Unit = {},
+    val onDismissBanner: () -> Unit = {},
+    val onDirectorySearchChange: (String) -> Unit = {},
+    val onDirectoryFilterChange: (LedgerAccountType?) -> Unit = {},
+    val onMicTap: () -> Unit = {},
+    val onSubmitVoiceText: (String) -> Unit = {},
+    val onConfirmVoiceProposal: (
+        selectedAccountId: String?,
+        newAccountName: String,
+        newAccountType: LedgerAccountType,
+        transactionType: LedgerTransactionType,
+        amountPaise: Long,
+        itemDescription: String,
+        transactionDateEpochMs: Long,
+        isBackdated: Boolean,
+        idempotencyKey: String,
+        voiceTranscript: String
+    ) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
+    val onConfirmManualTransaction: (
+        accountId: String,
+        transactionType: LedgerTransactionType,
+        amountPaise: Long,
+        itemDescription: String,
+        isBackdatedYesterday: Boolean
+    ) -> Unit = { _, _, _, _, _ -> },
+    val onCreateAccount: (
+        name: String,
+        phone: String,
+        type: LedgerAccountType,
+        openingBalanceRupees: String,
+        notes: String
+    ) -> Unit = { _, _, _, _, _ -> },
+    val onSubmitCorrection: (
+        originalTransactionId: String,
+        newType: LedgerTransactionType,
+        newAmountRupees: String,
+        newDescription: String,
+        reason: String
+    ) -> Unit = { _, _, _, _, _ -> },
+    val onTriggerSyncNow: () -> Unit = {},
+    val onSaveMerchantSettings: (newPin: String, shopName: String) -> Unit = { _, _ -> },
+    val onDisablePin: () -> Unit = {},
+    val onLockNow: () -> Unit = {},
+    val onUnlockWithPin: (enteredPin: String, onError: (String) -> Unit) -> Unit = { _, _ -> },
+    val onLoadDevDemoData: () -> Unit = {}
+)

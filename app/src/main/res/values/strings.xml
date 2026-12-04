@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">Simpbook</string>
+    <string name="app_subtitle">Digital Bahi Khata • बही खाता • బహీ ఖాతా</string>
+    <string name="page_number_label">Page #%1$d</string>
+    <string name="tap_mic_hint">Tap mic &amp; speak in English, हिंदी, or తెలుగు</string>
+    <string name="confirm_transaction_title">Verify &amp; Confirm Entry</string>
+    <string name="confirm_save_btn">Confirm &amp; Write in Khata</string>
+    <string name="cancel_btn">Cancel</string>
+    <string name="index_drawer_title">Bahi Khata Index (सूची / సూచిక)</string>
+    <string name="add_account_title">Open New Khata Page</string>
+    <string name="sync_queue_title">Offline &amp; Sync Queue</string>
+    <string name="pin_lock_title">Shopkeeper PIN Lock</string>
+    <string name="correction_title">Audit Correction Entry</string>
+</resources>

@@ -1,0 +1,91 @@
+package com.shivapeddi.simpbook.core.domain.repository
+
+import com.shivapeddi.simpbook.core.domain.model.AccountType
+import com.shivapeddi.simpbook.core.domain.model.AuditLogEntry
+import com.shivapeddi.simpbook.core.domain.model.LedgerAccount
+import com.shivapeddi.simpbook.core.domain.model.LedgerTransaction
+import com.shivapeddi.simpbook.core.domain.model.SyncQueueEntry
+import com.shivapeddi.simpbook.core.domain.model.TransactionType
+import kotlinx.coroutines.flow.Flow
+
+/**
+ * Clean Architecture shared KMP domain repository contract for Simpbook ledger operations.
+ * All financial writes execute atomically inside database transactions and enqueue sync records.
+ */
+interface LedgerRepository {
+
+    fun observeAllAccounts(): Flow<List<LedgerAccount>>
+
+    fun observeTransactionsForAccount(accountId: String): Flow<List<LedgerTransaction>>
+
+    fun observeAllTransactions(): Flow<List<LedgerTransaction>>
+
+    fun observeAuditLogsForAccount(accountId: String): Flow<List<AuditLogEntry>>
+
+    fun observeSyncQueue(): Flow<List<SyncQueueEntry>>
+
+    suspend fun getAccountById(accountId: String): LedgerAccount?
+
+    suspend fun findAccountByNameFuzzy(query: String): LedgerAccount?
+
+    /**
+     * Creates a new Customer or Supplier account with an auto-assigned permanent page number.
+     */
+    suspend fun createAccount(
+        name: String,
+        phoneNumber: String,
+        accountType: AccountType,
+        openingBalancePaise: Long,
+        villageOrNotes: String
+    ): Result<LedgerAccount>
+
+    /**
+     * Atomically records a confirmed financial transaction, writes an immutable audit log entry,
+     * and enqueues an idempotent synchronization record.
+     *
+     * Mandatory rule: Never invoke without explicit user confirmation in the UI.
+     */
+    suspend fun recordConfirmedTransaction(
+        accountId: String,
+        idempotencyKey: String,
+        type: TransactionType,
+        amountPaise: Long,
+        itemDescription: String,
+        transactionDateEpochMs: Long,
+        isBackdated: Boolean,
+        voiceTranscript: String?
+    ): Result<LedgerTransaction>
+
+    /**
+     * Atomically corrects an existing transaction without deleting history:
+     * 1. Marks the original transaction as reversed by correction.
+     * 2. Inserts a new linked correction transaction with the updated amount/details.
+     * 3. Records an AuditLogEntry documenting the previous amount, new amount, and reason.
+     */
+    suspend fun recordTransactionCorrection(
+        originalTransactionId: String,
+        newType: TransactionType,
+        newAmountPaise: Long,
+        newItemDescription: String,
+        correctionReason: String
+    ): Result<LedgerTransaction>
+
+    /**
+     * Attempts to upload pending/retryable sync-queue items through the configured remote backend.
+     * Records are marked SYNCED only after a valid backend acknowledgement; otherwise they remain
+     * safely stored locally as PENDING or retryable FAILED.
+     */
+    suspend fun syncPendingQueue(): Result<com.shivapeddi.simpbook.core.domain.sync.SyncBatchSummary>
+
+    /**
+     * Legacy convenience wrapper over [syncPendingQueue] returning the number of backend-confirmed
+     * records only when sync succeeds without unconfigured/offline/retryable failures.
+     */
+    suspend fun processPendingSyncQueue(): Result<Int>
+
+    /**
+     * Explicit, development-only manual action to populate sample ledger records into an empty ledger.
+     * Must NEVER be invoked automatically during startup or in production/release builds.
+     */
+    suspend fun seedDevelopmentDemoData(isDebugBuild: Boolean): Result<Int>
+}

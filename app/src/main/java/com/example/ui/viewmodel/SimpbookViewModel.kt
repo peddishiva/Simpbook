@@ -1,0 +1,805 @@
+package com.example.ui.viewmodel
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
+import com.example.core.data.security.MerchantSecurityController
+import com.example.core.platform.speech.SpeechController
+import com.example.core.platform.speech.SpeechListenState
+import com.shivapeddi.simpbook.core.domain.finance.FinancialCalculator
+import com.shivapeddi.simpbook.core.domain.model.AccountBalanceSummary
+import com.shivapeddi.simpbook.core.domain.model.AccountType
+import com.shivapeddi.simpbook.core.domain.model.AppLanguage
+import com.shivapeddi.simpbook.core.domain.model.AuditLogEntry
+import com.shivapeddi.simpbook.core.domain.model.LedgerAccount
+import com.shivapeddi.simpbook.core.domain.model.LedgerTransaction
+import com.shivapeddi.simpbook.core.domain.model.SyncQueueEntry
+import com.shivapeddi.simpbook.core.domain.model.TransactionType
+import com.shivapeddi.simpbook.core.domain.model.VoiceInterpretationResult
+import com.shivapeddi.simpbook.core.domain.repository.LedgerRepository
+import com.shivapeddi.simpbook.core.domain.security.PinVerificationResult
+import com.shivapeddi.simpbook.core.domain.voice.VoiceIntentInterpreter
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import java.util.UUID
+
+/**
+ * Overlay modal states for Simpbook so the single-page notebook experience remains uncluttered.
+ */
+sealed interface NotebookOverlay {
+    data object None : NotebookOverlay
+    data object IndexDirectory : NotebookOverlay
+    data class CreateAccount(
+        val prefilledName: String = "",
+        val prefilledType: AccountType = AccountType.CUSTOMER
+    ) : NotebookOverlay
+    data class ManualEntry(
+        val account: LedgerAccount,
+        val defaultType: TransactionType
+    ) : NotebookOverlay
+    data class ConfirmVoiceProposal(
+        val proposal: VoiceInterpretationResult.TransactionProposal,
+        val resolvedAccount: LedgerAccount?,
+        val idempotencyKey: String
+    ) : NotebookOverlay
+    data class CorrectEntry(
+        val account: LedgerAccount,
+        val originalTransaction: LedgerTransaction
+    ) : NotebookOverlay
+    data class AuditHistorySheet(
+        val account: LedgerAccount
+    ) : NotebookOverlay
+    data object SyncAndBackupSheet : NotebookOverlay
+    data object PinSettingsSheet : NotebookOverlay
+}
+
+/**
+ * Feedback banner shown at the top of the notebook page for spoken/text confirmations,
+ * balance inquiry replies, or clarification questions.
+ */
+data class AssistantBannerMessage(
+    val title: String,
+    val body: String,
+    val isClarificationOrError: Boolean = false
+)
+
+data class SimpbookUiState(
+    val isLoading: Boolean = true,
+    val shopName: String = "Sri Lakshmi Kirana & General Store",
+    val language: AppLanguage = AppLanguage.ENGLISH,
+    val isPinEnabled: Boolean = false,
+    val isPinLocked: Boolean = false,
+    val isVoiceResponseEnabled: Boolean = true,
+    val accounts: List<LedgerAccount> = emptyList(),
+    val currentPageIndex: Int = 0,
+    val transactionsByAccount: Map<String, List<LedgerTransaction>> = emptyMap(),
+    val balancesByAccount: Map<String, AccountBalanceSummary> = emptyMap(),
+    val runningBalancesByAccount: Map<String, Map<String, Long>> = emptyMap(),
+    val syncQueue: List<SyncQueueEntry> = emptyList(),
+    val activeAccountAuditLogs: List<AuditLogEntry> = emptyList(),
+    val speechListenState: SpeechListenState = SpeechListenState.Idle,
+    val isInterpretingVoice: Boolean = false,
+    val assistantBanner: AssistantBannerMessage? = null,
+    val activeOverlay: NotebookOverlay = NotebookOverlay.None,
+    val searchQuery: String = "",
+    val filterAccountType: AccountType? = null,
+    val isDebugBuild: Boolean = false
+) {
+    val currentAccount: LedgerAccount?
+        get() = accounts.getOrNull(currentPageIndex.coerceIn(0, (accounts.size - 1).coerceAtLeast(0)))
+
+    val currentAccountTransactions: List<LedgerTransaction>
+        get() = currentAccount?.let { transactionsByAccount[it.id].orEmpty() }.orEmpty()
+
+    val currentAccountBalance: AccountBalanceSummary?
+        get() = currentAccount?.let { balancesByAccount[it.id] }
+
+    val currentRunningBalances: Map<String, Long>
+        get() = currentAccount?.let { runningBalancesByAccount[it.id].orEmpty() }.orEmpty()
+
+    val pendingSyncCount: Int
+        get() = syncQueue.count { it.status.name != "SYNCED" }
+}
+
+class SimpbookViewModel(
+    private val repository: LedgerRepository,
+    private val voiceInterpreter: VoiceIntentInterpreter,
+    private val speechService: SpeechController,
+    private val securityManager: MerchantSecurityController,
+    private val isDebugBuild: Boolean = BuildConfig.DEBUG
+) : ViewModel() {
+
+    private val _currentPageIndex = MutableStateFlow(0)
+    private val _isPinUnlockedThisSession = MutableStateFlow(false)
+    private val _isInterpretingVoice = MutableStateFlow(false)
+    private val _assistantBanner = MutableStateFlow<AssistantBannerMessage?>(null)
+    private val _activeOverlay = MutableStateFlow<NotebookOverlay>(NotebookOverlay.None)
+    private val _searchQuery = MutableStateFlow("")
+    private val _filterAccountType = MutableStateFlow<AccountType?>(null)
+    private var voiceInterpretationJob: Job? = null
+    private var voiceInterpretationSeq: Long = 0L
+
+    private data class LedgerCoreSnapshot(
+        val accounts: List<LedgerAccount>,
+        val allTransactions: List<LedgerTransaction>,
+        val syncQueue: List<SyncQueueEntry>
+    )
+
+    private data class MerchantPrefsSnapshot(
+        val language: AppLanguage,
+        val shopName: String,
+        val isPinEnabled: Boolean,
+        val isVoiceResponseEnabled: Boolean
+    )
+
+    private val ledgerCoreFlow = combine(
+        repository.observeAllAccounts(),
+        repository.observeAllTransactions(),
+        repository.observeSyncQueue()
+    ) { accounts, transactions, syncQueue ->
+        LedgerCoreSnapshot(accounts, transactions, syncQueue)
+    }
+
+    private val merchantPrefsFlow = combine(
+        securityManager.selectedLanguageFlow,
+        securityManager.shopNameFlow,
+        securityManager.isPinEnabledFlow,
+        securityManager.isVoiceResponseEnabledFlow
+    ) { lang, shopName, pinEnabled, voiceEnabled ->
+        MerchantPrefsSnapshot(lang, shopName, pinEnabled, voiceEnabled)
+    }
+
+    /**
+     * Declarative, lifecycle-bound audit log stream derived from [_activeOverlay].
+     * Guarantees at most one upstream Room collector while [NotebookOverlay.AuditHistorySheet] is open,
+     * immediately cancels the previous collector on account switch or overlay dismissal,
+     * and pauses automatically when UI stops collecting.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val activeAuditLogsFlow: Flow<List<AuditLogEntry>> = _activeOverlay
+        .map { overlay -> (overlay as? NotebookOverlay.AuditHistorySheet)?.account?.id }
+        .distinctUntilChanged()
+        .flatMapLatest { accountId ->
+            if (accountId == null) {
+                flowOf(emptyList())
+            } else {
+                repository.observeAuditLogsForAccount(accountId)
+            }
+        }
+
+    val uiState: StateFlow<SimpbookUiState> = combine(
+        ledgerCoreFlow,
+        merchantPrefsFlow,
+        _currentPageIndex,
+        _isPinUnlockedThisSession,
+        speechService.listenState,
+        _isInterpretingVoice,
+        _assistantBanner,
+        _activeOverlay,
+        _searchQuery,
+        _filterAccountType,
+        activeAuditLogsFlow
+    ) { values ->
+        val core = values[0] as LedgerCoreSnapshot
+        val prefs = values[1] as MerchantPrefsSnapshot
+        val rawPageIndex = values[2] as Int
+        val pinUnlocked = values[3] as Boolean
+        val speechState = values[4] as SpeechListenState
+        val isInterpreting = values[5] as Boolean
+        val banner = values[6] as AssistantBannerMessage?
+        val overlay = values[7] as NotebookOverlay
+        val search = values[8] as String
+        val filterType = values[9] as AccountType?
+        @Suppress("UNCHECKED_CAST")
+        val auditLogs = values[10] as List<AuditLogEntry>
+
+        val groupedTx = core.allTransactions.groupBy { it.accountId }
+        val balancesMap = LinkedHashMap<String, AccountBalanceSummary>(core.accounts.size)
+        val runningBalancesMap = LinkedHashMap<String, Map<String, Long>>(core.accounts.size)
+
+        for (account in core.accounts) {
+            val accountTxs = FinancialCalculator.sortChronological(groupedTx[account.id].orEmpty())
+            balancesMap[account.id] = FinancialCalculator.calculateAccountBalance(account, accountTxs)
+            runningBalancesMap[account.id] = FinancialCalculator.calculateRunningBalances(
+                openingBalancePaise = account.openingBalancePaise,
+                chronologicalTransactions = accountTxs
+            )
+        }
+
+        val safeIndex = if (core.accounts.isEmpty()) 0 else rawPageIndex.coerceIn(0, core.accounts.size - 1)
+
+        SimpbookUiState(
+            isLoading = false,
+            shopName = prefs.shopName,
+            language = prefs.language,
+            isPinEnabled = prefs.isPinEnabled,
+            isPinLocked = prefs.isPinEnabled && !pinUnlocked,
+            isVoiceResponseEnabled = prefs.isVoiceResponseEnabled,
+            accounts = core.accounts,
+            currentPageIndex = safeIndex,
+            transactionsByAccount = groupedTx,
+            balancesByAccount = balancesMap,
+            runningBalancesByAccount = runningBalancesMap,
+            syncQueue = core.syncQueue,
+            activeAccountAuditLogs = auditLogs,
+            speechListenState = speechState,
+            isInterpretingVoice = isInterpreting,
+            assistantBanner = banner,
+            activeOverlay = overlay,
+            searchQuery = search,
+            filterAccountType = filterType,
+            isDebugBuild = isDebugBuild
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = SimpbookUiState(isDebugBuild = isDebugBuild)
+    )
+
+    init {
+        // Fresh installations intentionally start with an empty ledger (zero automatic demo seeding).
+        // Automatically observe completed speech recognition transcripts
+        viewModelScope.launch {
+            speechService.listenState.collect { state ->
+                when (state) {
+                    is SpeechListenState.Completed -> {
+                        speechService.resetState()
+                        interpretSpokenOrTypedCommand(state.finalText)
+                    }
+                    is SpeechListenState.Error -> {
+                        _assistantBanner.value = AssistantBannerMessage(
+                            title = "Voice Recognition Info",
+                            body = state.reason,
+                            isClarificationOrError = true
+                        )
+                    }
+                    else -> {}
+                }
+            }
+        }
+    }
+
+    fun selectPage(index: Int) {
+        val total = uiState.value.accounts.size
+        if (total == 0) return
+        _currentPageIndex.value = index.coerceIn(0, total - 1)
+    }
+
+    fun jumpToAccount(accountId: String) {
+        val idx = uiState.value.accounts.indexOfFirst { it.id == accountId }
+        if (idx >= 0) {
+            _currentPageIndex.value = idx
+            _activeOverlay.value = NotebookOverlay.None
+        }
+    }
+
+    fun setLanguage(language: AppLanguage) {
+        viewModelScope.launch {
+            securityManager.setLanguage(language)
+            speechService.setTtsLanguage(language)
+        }
+    }
+
+    fun setVoiceResponseEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            securityManager.setVoiceResponseEnabled(enabled)
+        }
+    }
+
+    fun openOverlay(overlay: NotebookOverlay) {
+        _activeOverlay.value = overlay
+    }
+
+    fun closeOverlay() {
+        _activeOverlay.value = NotebookOverlay.None
+    }
+
+    fun dismissBanner() {
+        _assistantBanner.value = null
+    }
+
+    fun updateSearchQuery(query: String) {
+        _searchQuery.value = query
+    }
+
+    fun updateAccountTypeFilter(type: AccountType?) {
+        _filterAccountType.value = type
+    }
+
+    fun startMicrophoneListening() {
+        _assistantBanner.value = null
+        speechService.startListening(uiState.value.language)
+    }
+
+    fun stopMicrophoneListening() {
+        speechService.stopListening()
+    }
+
+    /**
+     * Runs the voice or text command through [GeminiVoiceInterpreter] (with offline fallback)
+     * and presents either:
+     * 1. A mandatory transaction confirmation sheet ([NotebookOverlay.ConfirmVoiceProposal]),
+     * 2. A deterministic balance inquiry answer calculated by [FinancialCalculator], or
+     * 3. A clarification prompt if the command is ambiguous.
+     */
+    fun interpretSpokenOrTypedCommand(transcript: String) {
+        val trimmed = transcript.trim()
+        if (trimmed.isEmpty()) return
+
+        voiceInterpretationJob?.cancel()
+        val requestSeq = ++voiceInterpretationSeq
+        voiceInterpretationJob = viewModelScope.launch {
+            _isInterpretingVoice.value = true
+            _assistantBanner.value = null
+            try {
+                val state = uiState.value
+                val interpretation = voiceInterpreter.interpretVoiceCommand(
+                    transcript = trimmed,
+                    existingAccounts = state.accounts,
+                    currentAccount = state.currentAccount,
+                    language = state.language
+                )
+
+                when (interpretation) {
+                    is VoiceInterpretationResult.TransactionProposal -> {
+                        // Navigate to the matched account page if found so the user sees the page behind the preview
+                        interpretation.matchedAccount?.let { matched ->
+                            val idx = state.accounts.indexOfFirst { it.id == matched.id }
+                            if (idx >= 0) {
+                                _currentPageIndex.value = idx
+                            }
+                        }
+
+                        _activeOverlay.value = NotebookOverlay.ConfirmVoiceProposal(
+                            proposal = interpretation,
+                            resolvedAccount = interpretation.matchedAccount,
+                            idempotencyKey = "voice_tx_${UUID.randomUUID()}"
+                        )
+
+                        speechService.speakConfirmation(
+                            message = interpretation.spokenConfirmationPrompt,
+                            language = state.language,
+                            enabled = state.isVoiceResponseEnabled
+                        )
+                    }
+
+                    is VoiceInterpretationResult.BalanceInquiry -> {
+                        val matched = interpretation.matchedAccount
+                        if (matched != null) {
+                            val idx = state.accounts.indexOfFirst { it.id == matched.id }
+                            if (idx >= 0) _currentPageIndex.value = idx
+
+                            val summary = state.balancesByAccount[matched.id]
+                                ?: FinancialCalculator.calculateAccountBalance(
+                                    matched,
+                                    state.transactionsByAccount[matched.id].orEmpty()
+                                )
+                            val formattedNet = FinancialCalculator.formatPaiseToInr(kotlin.math.abs(summary.netBalancePaise))
+                            val statusText = summary.statusLabel(state.language)
+
+                            val replyMessage = when (state.language) {
+                                AppLanguage.ENGLISH -> "${matched.name} (Page #${matched.pageNumber}): $statusText is $formattedNet."
+                                AppLanguage.HINDI -> "${matched.name} (पन्ना #${matched.pageNumber}): $statusText $formattedNet है।"
+                                AppLanguage.TELUGU -> "${matched.name} (పేజీ #${matched.pageNumber}): $statusText $formattedNet."
+                            }
+
+                            _assistantBanner.value = AssistantBannerMessage(
+                                title = "Hisaab Balance Inquiry • \"${interpretation.rawTranscript}\"",
+                                body = replyMessage,
+                                isClarificationOrError = false
+                            )
+                            speechService.speakConfirmation(
+                                message = replyMessage,
+                                language = state.language,
+                                enabled = state.isVoiceResponseEnabled
+                            )
+                        } else {
+                            val notFoundMsg = "Could not find a Bahi Khata page for \"${interpretation.queriedName}\". Tap + to open a new page."
+                            _assistantBanner.value = AssistantBannerMessage(
+                                title = "Account Not Found",
+                                body = notFoundMsg,
+                                isClarificationOrError = true
+                            )
+                            speechService.speakConfirmation(
+                                message = notFoundMsg,
+                                language = state.language,
+                                enabled = state.isVoiceResponseEnabled
+                            )
+                        }
+                    }
+
+                    is VoiceInterpretationResult.ClarificationNeeded -> {
+                        _assistantBanner.value = AssistantBannerMessage(
+                            title = "Clarification Needed • \"${interpretation.rawTranscript}\"",
+                            body = interpretation.questionToAskUser,
+                            isClarificationOrError = true
+                        )
+                        speechService.speakConfirmation(
+                            message = interpretation.questionToAskUser,
+                            language = state.language,
+                            enabled = state.isVoiceResponseEnabled
+                        )
+                    }
+                }
+            } finally {
+                if (voiceInterpretationSeq == requestSeq) {
+                    _isInterpretingVoice.value = false
+                    voiceInterpretationJob = null
+                }
+            }
+        }
+    }
+
+    /**
+     * Saves a transaction ONLY after the user has explicitly reviewed and tapped "Confirm & Write in Khata".
+     * If the voice command referred to a brand-new customer/supplier not yet in the notebook,
+     * creates their permanent page first and then records the transaction atomically.
+     */
+    fun confirmAndSaveProposedTransaction(
+        existingAccount: LedgerAccount?,
+        newAccountName: String,
+        newAccountType: AccountType,
+        transactionType: TransactionType,
+        amountPaise: Long,
+        itemDescription: String,
+        transactionDateEpochMs: Long,
+        isBackdated: Boolean,
+        idempotencyKey: String,
+        voiceTranscript: String?
+    ) {
+        viewModelScope.launch {
+            val state = uiState.value
+            val targetAccount: LedgerAccount = existingAccount ?: run {
+                val created = repository.createAccount(
+                    name = newAccountName.ifBlank { "New Customer" },
+                    phoneNumber = "",
+                    accountType = newAccountType,
+                    openingBalancePaise = 0L,
+                    villageOrNotes = "Created via Voice Command"
+                ).getOrElse { err ->
+                    _assistantBanner.value = AssistantBannerMessage(
+                        title = "Could Not Create Account",
+                        body = err.localizedMessage ?: "Validation error.",
+                        isClarificationOrError = true
+                    )
+                    return@launch
+                }
+                created
+            }
+
+            val result = repository.recordConfirmedTransaction(
+                accountId = targetAccount.id,
+                idempotencyKey = idempotencyKey,
+                type = transactionType,
+                amountPaise = amountPaise,
+                itemDescription = itemDescription,
+                transactionDateEpochMs = transactionDateEpochMs,
+                isBackdated = isBackdated,
+                voiceTranscript = voiceTranscript
+            )
+
+            result.fold(
+                onSuccess = { savedTx ->
+                    _activeOverlay.value = NotebookOverlay.None
+                    val formattedAmount = FinancialCalculator.formatPaiseToInr(savedTx.amountPaise)
+                    val confirmationText = when (state.language) {
+                        AppLanguage.ENGLISH -> "Written in Page #${targetAccount.pageNumber} (${targetAccount.name}): ${savedTx.type.labelEn} of $formattedAmount."
+                        AppLanguage.HINDI -> "पन्ना #${targetAccount.pageNumber} (${targetAccount.name}) में $formattedAmount ${savedTx.type.labelHi} लिख दिया गया।"
+                        AppLanguage.TELUGU -> "పేజీ #${targetAccount.pageNumber} (${targetAccount.name})లో $formattedAmount ${savedTx.type.labelTe} రాయబడింది."
+                    }
+                    _assistantBanner.value = AssistantBannerMessage(
+                        title = "Bahi Khata Entry Confirmed ✓",
+                        body = confirmationText,
+                        isClarificationOrError = false
+                    )
+                    speechService.speakConfirmation(
+                        message = confirmationText,
+                        language = state.language,
+                        enabled = state.isVoiceResponseEnabled
+                    )
+                    // Jump to the target account page
+                    val newIdx = uiState.value.accounts.indexOfFirst { it.id == targetAccount.id }
+                    if (newIdx >= 0) {
+                        _currentPageIndex.value = newIdx
+                    }
+                },
+                onFailure = { err ->
+                    _assistantBanner.value = AssistantBannerMessage(
+                        title = "Entry Rejected",
+                        body = err.localizedMessage ?: "Failed to record transaction.",
+                        isClarificationOrError = true
+                    )
+                }
+            )
+        }
+    }
+
+    fun createNewAccount(
+        name: String,
+        phoneNumber: String,
+        accountType: AccountType,
+        openingBalanceRupeesInput: String,
+        villageOrNotes: String
+    ) {
+        viewModelScope.launch {
+            val openingPaise = if (openingBalanceRupeesInput.isBlank()) {
+                0L
+            } else {
+                FinancialCalculator.parseRupeesToPaise(openingBalanceRupeesInput) ?: run {
+                    _assistantBanner.value = AssistantBannerMessage(
+                        title = "Invalid Opening Balance",
+                        body = "Please enter a valid non-negative rupee amount (e.g., 500 or 250.50).",
+                        isClarificationOrError = true
+                    )
+                    return@launch
+                }
+            }
+
+            val result = repository.createAccount(
+                name = name,
+                phoneNumber = phoneNumber,
+                accountType = accountType,
+                openingBalancePaise = openingPaise,
+                villageOrNotes = villageOrNotes
+            )
+
+            result.fold(
+                onSuccess = { created ->
+                    _activeOverlay.value = NotebookOverlay.None
+                    val updatedList = uiState.value.accounts
+                    val idx = updatedList.indexOfFirst { it.id == created.id }
+                    if (idx >= 0) {
+                        _currentPageIndex.value = idx
+                    } else {
+                        _currentPageIndex.value = updatedList.size
+                    }
+                    _assistantBanner.value = AssistantBannerMessage(
+                        title = "New Khata Page #${created.pageNumber} Opened",
+                        body = "${created.name} (${created.accountType.labelEn}) added to your Bahi Khata.",
+                        isClarificationOrError = false
+                    )
+                },
+                onFailure = { err ->
+                    _assistantBanner.value = AssistantBannerMessage(
+                        title = "Could Not Create Page",
+                        body = err.localizedMessage ?: "Failed to create account.",
+                        isClarificationOrError = true
+                    )
+                }
+            )
+        }
+    }
+
+    fun submitTransactionCorrection(
+        originalTransactionId: String,
+        newType: TransactionType,
+        newAmountRupeesInput: String,
+        newItemDescription: String,
+        correctionReason: String
+    ) {
+        viewModelScope.launch {
+            val newAmountPaise = FinancialCalculator.parseRupeesToPaise(newAmountRupeesInput)
+            if (newAmountPaise == null || newAmountPaise <= 0L) {
+                _assistantBanner.value = AssistantBannerMessage(
+                    title = "Invalid Correction Amount",
+                    body = "Corrected amount must be greater than ₹0.",
+                    isClarificationOrError = true
+                )
+                return@launch
+            }
+
+            val result = repository.recordTransactionCorrection(
+                originalTransactionId = originalTransactionId,
+                newType = newType,
+                newAmountPaise = newAmountPaise,
+                newItemDescription = newItemDescription,
+                correctionReason = correctionReason
+            )
+
+            result.fold(
+                onSuccess = { corrTx ->
+                    _activeOverlay.value = NotebookOverlay.None
+                    val formatted = FinancialCalculator.formatPaiseToInr(corrTx.amountPaise)
+                    _assistantBanner.value = AssistantBannerMessage(
+                        title = "Audit Correction Recorded ✓",
+                        body = "Original entry preserved in history and replaced by corrected entry of $formatted.",
+                        isClarificationOrError = false
+                    )
+                },
+                onFailure = { err ->
+                    _assistantBanner.value = AssistantBannerMessage(
+                        title = "Correction Failed",
+                        body = err.localizedMessage ?: "Could not save correction.",
+                        isClarificationOrError = true
+                    )
+                }
+            )
+        }
+    }
+
+    fun triggerSyncNow() {
+        viewModelScope.launch {
+            val result = repository.syncPendingQueue()
+            result.fold(
+                onSuccess = { summary ->
+                    _assistantBanner.value = when {
+                        !summary.backendConfigured -> AssistantBannerMessage(
+                            title = "Cloud Sync Not Configured",
+                            body = if (summary.remainingPendingCount > 0) {
+                                "All ${summary.remainingPendingCount} ledger records remain safely saved locally on this device (Pending Sync)."
+                            } else {
+                                "Cloud sync backend is not configured. All ledger data is stored locally on this device."
+                            },
+                            isClarificationOrError = true
+                        )
+                        summary.isOffline -> AssistantBannerMessage(
+                            title = "Offline — Saved Locally",
+                            body = "No network connection. ${summary.remainingPendingCount} record(s) stay queued locally and will retry when online.",
+                            isClarificationOrError = true
+                        )
+                        summary.failedRetryableCount > 0 -> AssistantBannerMessage(
+                            title = "Sync Incomplete — Retry Queued",
+                            body = summary.message,
+                            isClarificationOrError = true
+                        )
+                        summary.acknowledgedCount > 0 -> AssistantBannerMessage(
+                            title = "Cloud Sync Confirmed ✓",
+                            body = summary.message,
+                            isClarificationOrError = false
+                        )
+                        else -> AssistantBannerMessage(
+                            title = "All Records Confirmed ✓",
+                            body = summary.message,
+                            isClarificationOrError = false
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _assistantBanner.value = AssistantBannerMessage(
+                        title = "Sync Queued for Retry",
+                        body = err.localizedMessage ?: "Records remain safely saved locally for retry.",
+                        isClarificationOrError = true
+                    )
+                }
+            )
+        }
+    }
+
+    /**
+     * Explicit, development-only manual action to load sample accounts into an empty ledger.
+     * Never invoked automatically and strictly blocked in production/release builds.
+     */
+    fun loadDevelopmentDemoData() {
+        if (!isDebugBuild) return
+        viewModelScope.launch {
+            val result = repository.seedDevelopmentDemoData(isDebugBuild = isDebugBuild)
+            result.fold(
+                onSuccess = { count ->
+                    _activeOverlay.value = NotebookOverlay.None
+                    _assistantBanner.value = AssistantBannerMessage(
+                        title = "Sample Ledger Loaded (Dev Only)",
+                        body = "Loaded $count development sample accounts into the empty ledger.",
+                        isClarificationOrError = false
+                    )
+                },
+                onFailure = { err ->
+                    _assistantBanner.value = AssistantBannerMessage(
+                        title = "Sample Data Unavailable",
+                        body = err.localizedMessage ?: "Sample data can only be loaded into an empty debug ledger.",
+                        isClarificationOrError = true
+                    )
+                }
+            )
+        }
+    }
+
+    fun unlockWithPin(enteredPin: String, onError: (String) -> Unit) {
+        viewModelScope.launch {
+            when (val result = securityManager.verifyPinDetailed(enteredPin)) {
+                PinVerificationResult.Success -> {
+                    _isPinUnlockedThisSession.value = true
+                }
+                PinVerificationResult.InvalidFormat -> {
+                    onError("Enter a valid 4-digit shopkeeper PIN.")
+                }
+                is PinVerificationResult.InvalidPin -> {
+                    val remaining = result.remainingAttemptsBeforeLockout
+                    val attemptLabel = if (remaining == 1) "1 attempt" else "$remaining attempts"
+                    onError("Incorrect PIN. $attemptLabel left before temporary lockout.")
+                }
+                is PinVerificationResult.LockedOut -> {
+                    onError(
+                        "Too many incorrect attempts. Try again in ${formatLockoutDuration(result.remainingSeconds)}."
+                    )
+                }
+                PinVerificationResult.CredentialUnavailable -> {
+                    onError(
+                        "Stored PIN credential could not be verified on this device. Access remains locked."
+                    )
+                }
+            }
+        }
+    }
+
+    private fun formatLockoutDuration(remainingSeconds: Long): String {
+        val safeSeconds = remainingSeconds.coerceAtLeast(1L)
+        val minutes = safeSeconds / 60L
+        val seconds = safeSeconds % 60L
+        return if (minutes > 0L) {
+            "${minutes}m ${seconds.toString().padStart(2, '0')}s"
+        } else {
+            "${seconds}s"
+        }
+    }
+
+    fun configureMerchantPin(newPin: String, shopName: String) {
+        viewModelScope.launch {
+            securityManager.setShopName(shopName)
+            if (newPin.isNotBlank()) {
+                val res = securityManager.configurePin(newPin)
+                res.fold(
+                    onSuccess = {
+                        _isPinUnlockedThisSession.value = true
+                        _activeOverlay.value = NotebookOverlay.None
+                        _assistantBanner.value = AssistantBannerMessage(
+                            title = "Shopkeeper PIN Enabled",
+                            body = "Your Bahi Khata is now protected with a Keystore-encrypted 4-digit PIN (PBKDF2-HMAC-SHA256).",
+                            isClarificationOrError = false
+                        )
+                    },
+                    onFailure = { err ->
+                        val isFormatError = err is IllegalArgumentException
+                        _assistantBanner.value = AssistantBannerMessage(
+                            title = if (isFormatError) "Invalid PIN" else "Unable to Save PIN",
+                            body = if (isFormatError) {
+                                err.localizedMessage ?: "PIN must be 4 digits."
+                            } else {
+                                "Could not secure PIN using Android Keystore on this device."
+                            },
+                            isClarificationOrError = true
+                        )
+                    }
+                )
+            } else {
+                _activeOverlay.value = NotebookOverlay.None
+            }
+        }
+    }
+
+    fun disableMerchantPin() {
+        viewModelScope.launch {
+            securityManager.disablePin()
+            _isPinUnlockedThisSession.value = false
+            _activeOverlay.value = NotebookOverlay.None
+            _assistantBanner.value = AssistantBannerMessage(
+                title = "PIN Protection Disabled",
+                body = "Shopkeeper PIN lock has been turned off.",
+                isClarificationOrError = false
+            )
+        }
+    }
+
+    fun lockNotebookNow() {
+        if (uiState.value.isPinEnabled) {
+            _isPinUnlockedThisSession.value = false
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        voiceInterpretationJob?.cancel()
+        voiceInterpretationJob = null
+        speechService.shutdown()
+    }
+}

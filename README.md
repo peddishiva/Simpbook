@@ -1,11 +1,160 @@
-<div align="center">
+# Simpbook
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+Simpbook is a voice-first, offline-capable digital **Bahi Khata** ledger application designed for Indian Kirana stores and small merchants, with multilingual support across **English**, **Hindi (हिंदी)**, and **Telugu (తెలుగు)**.
 
-  <h1>Built with AI Studio</h2>
+It combines a minimalist digital ruled ledger UI (built with Compose Multiplatform) with integer-safe paise accounting, an immutable audit trail, shopkeeper PIN security, and local Room persistence.
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+---
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## Current Implemented Features
 
-</div>
+- **Digital Ruled Customer & Supplier Ledgers**
+  - Dedicated ruled ledger pages per customer or supplier with permanent page numbers, account type, opening balance, and outstanding net balance.
+  - Reverse-chronological transaction display (newest entries on top) with compact single-line rows that expand to reveal itemized breakdowns and voice transcripts.
+  - Persistent in-ledger search and a Bahi Khata index drawer for fast page navigation.
+- **Integer-Safe Financial Domain (`:core:domain`)**
+  - All monetary math is computed exclusively in integer **paise** (`Long`) via `FinancialCalculator` to avoid floating-point rounding drift.
+  - Supports customer udhaar/payments and supplier purchases/payments with immutable correction accounting.
+- **Immutable Accounting Audit Trail**
+  - Recorded entries are never destructively deleted; corrections create linked adjustment/reversal records with mandatory reasons and full audit history logs.
+- **Voice-First Transaction Entry**
+  - Android speech recognition (`SpeechRecognizer`) and spoken feedback (`TextToSpeech`).
+  - Uses **Firebase AI Logic (Gemini)** with **Firebase App Check** for multilingual natural-language parsing, paired with a deterministic offline parser fallback (`OfflineVoiceCommandParser`).
+  - Always requires explicit merchant review and confirmation before writing any transaction to the ledger.
+- **Shopkeeper PIN Security**
+  - PBKDF2-HMAC-SHA256 key derivation (`Pbkdf2PinKeyDerivation`) with Android Keystore AES-GCM secret wrapping (`AndroidKeystoreSecretBox`) and brute-force lockout protection.
+  - Encrypted PIN preferences (`simpbook_merchant_prefs.preferences_pb`) are explicitly excluded from Android cloud backup and device transfer (`backup_rules.xml`, `data_extraction_rules.xml`).
+- **Safe Offline-First Room Persistence & Migrations**
+  - Local Room SQLite database with explicit versioned migrations (`v1 -> v2`), zero destructive migration fallbacks, and committed Room schema snapshots (`app/schemas/`).
+  - Fresh installations start genuinely empty with zero automatic demo-data seeding (a manual demo-data loader exists for debug builds only and is blocked in release builds and non-empty ledgers).
+- **Truthful Offline-First Sync Queue**
+  - Every local write creates a `PENDING` sync queue entry with a stable idempotency key and state-machine transitions (`SyncStateMachine`).
+  - Records are never falsely marked `SYNCED` upon local save; they remain `PENDING` or transition to retryable `FAILED` until a configured remote backend returns a verified acknowledgement.
+
+---
+
+## Technology Stack
+
+- **Language:** Kotlin `2.4.21` (Kotlin Multiplatform)
+- **UI:** Compose Multiplatform `1.11.0`, Material 3, Jetpack Compose BOM `2024.09.00`
+- **Build System:** Gradle `9.3.1`, Android Gradle Plugin `9.1.1`, KSP `2.3.14`
+- **Persistence:** AndroidX Room `2.7.0`, AndroidX DataStore Preferences `1.1.7`, SQLite Bundled JVM `2.5.0` (migration tests)
+- **Concurrency & Serialization:** Kotlinx Coroutines `1.10.2`, Kotlinx Serialization JSON `1.8.0`
+- **AI & Attestation:** Firebase BOM `35.1.0`, Firebase AI Logic (`firebase-ai`), Firebase App Check (reCAPTCHA / Debug provider)
+- **Testing:** JUnit 4, Kotlin Test, Kotlinx Coroutines Test, Bundled SQLite JVM tests, Robolectric `4.16.1`
+
+---
+
+## KMP Module Architecture
+
+Simpbook follows an Android-first Kotlin Multiplatform architecture:
+
+```text
+Simpbook/
+├── app/                     # Android application entry point, Room DB/migrations, PIN security,
+│                            # Android Speech/TTS, Firebase AI Logic & App Check, ViewModel
+│   ├── schemas/             # Exported Room schema snapshots (1.json, 2.json)
+│   └── src/
+│       ├── main/            # Android app source & resources
+│       ├── test/            # JVM unit, security, migration, sync, seeding & lifecycle tests
+│       └── androidTest/     # Android instrumentation smoke test
+├── composeApp/              # Shared Compose Multiplatform UI (digital ruled ledger, overlays, design tokens)
+│   └── src/
+│       ├── commonMain/      # Shared UI screens, components, theme, item parser
+│       ├── commonTest/      # Shared UI logic tests
+│       └── iosMain/         # Initial iOS UIViewController bridge shell
+├── core/
+│   ├── common/              # Shared cross-module utilities (KMP)
+│   ├── domain/              # Pure KMP financial calculator, ledger models, PIN & sync contracts, offline parser
+│   └── data/                # KMP data module scaffolding (Room/Ktor/DataStore dependencies configured)
+├── gradle/                  # Version catalog (libs.versions.toml) and Gradle wrapper
+├── gradlew / gradlew.bat    # Unix and Windows Gradle wrapper scripts
+├── .env.example             # Environment variable notes (no client GEMINI_API_KEY required)
+└── settings.gradle.kts      # Multi-module Gradle configuration
+```
+
+---
+
+## Prerequisites & Android Setup
+
+### Prerequisites
+- **JDK:** 17 or 21 (AGP 9.x requires JDK 17+; verified on JDK 21)
+- **Android SDK:** Compile & Target SDK `36` (`minSdk = 24`)
+- **IDE:** Android Studio (latest stable supporting AGP 9.1+ and KMP)
+
+### 1. Local Debug Keystore Setup (Fresh Clone)
+For environment compatibility, `app/build.gradle.kts` configures `debugConfig` to use `${rootDir}/debug.keystore`, which is intentionally excluded from Git via `.gitignore` so no signing keys are ever committed.
+
+After cloning the repository, create or copy a local debug keystore at the project root before building the debug APK:
+
+- **Option A — Reuse your existing Android debug keystore (macOS / Linux):**
+  ```bash
+  cp ~/.android/debug.keystore ./debug.keystore
+  ```
+- **Option B — Generate a fresh local debug keystore (macOS / Linux / Windows):**
+  ```bash
+  keytool -genkey -v -keystore debug.keystore \
+    -storepass android -alias androiddebugkey -keypass android \
+    -keyalg RSA -keysize 2048 -validity 10000 \
+    -dname "CN=Android Debug,O=Android,C=US"
+  ```
+
+> **Note:** Never commit `debug.keystore`, `*.keystore`, `*.keystore.base64`, or `*.jks` files. Release signing reads `KEYSTORE_PATH`, `STORE_PASSWORD`, and `KEY_PASSWORD` from environment variables.
+
+### 2. Firebase Configuration (Optional for Offline Core / Required for Gemini Voice Parsing)
+Simpbook runs fully offline for ledger accounts, manual entry, search, PIN lock, and deterministic offline voice parsing. To enable **Firebase AI Logic (Gemini)** voice interpretation:
+
+1. Create or open a Firebase project in the [Firebase Console](https://console.firebase.google.com/) and enable **Firebase AI Logic** and **Firebase App Check**.
+2. Register an Android app with application ID `com.aistudio.simpbook.khatax` (matching `app/build.gradle.kts`) and register your debug/release SHA-1 / SHA-256 certificate fingerprints.
+3. Download your `google-services.json` from Firebase Console and place it at:
+   ```text
+   app/google-services.json
+   ```
+   A sanitized structure reference is provided in `app/google-services.example.json`. `app/google-services.json` is listed in `.gitignore` so live project configurations are never committed.
+4. For release builds using App Check reCAPTCHA attestation, update `recaptcha_site_key` in `app/src/main/res/values/firebase_applet_config.xml` with your project's public reCAPTCHA site key.
+5. For debug builds with App Check enforcement enabled, register your debug token in Firebase Console or pass it via the `FIREBASE_APPCHECK_DEBUG_TOKEN` launch Intent extra.
+6. No `GEMINI_API_KEY` is required in `.env` (Gemini requests are authenticated via Firebase AI Logic + App Check).
+
+> **Build resilience:** Both `gradle.properties` (`googleServices.missing.passthrough=true`) and `app/build.gradle.kts` (`MissingGoogleServicesStrategy.WARN`) allow local compilation and unit tests to succeed even when `app/google-services.json` is not yet present.
+
+---
+
+## Build & Test Commands
+
+### Build Android Debug APK
+- **macOS / Linux:**
+  ```bash
+  ./gradlew :app:assembleDebug
+  ```
+- **Windows:**
+  ```bat
+  gradlew.bat :app:assembleDebug
+  ```
+
+### Run Unit, Migration, Security, Sync & Lifecycle Tests
+- **macOS / Linux:**
+  ```bash
+  ./gradlew :app:testDebugUnitTest \
+    --tests "com.example.SimpbookViewModelLifecycleTest" \
+    --tests "com.example.SimpbookFreshInstallAndSeedingTest" \
+    --tests "com.example.SimpbookSyncFlowTest" \
+    --tests "com.example.SimpbookDatabaseMigrationTest" \
+    --tests "com.example.PinSecurityTest" \
+    --tests "com.example.SimpbookUiAdapterTest" \
+    --tests "com.example.ExampleUnitTest" \
+    :core:domain:testAndroidHostTest \
+    :composeApp:testAndroidHostTest
+  ```
+- **Windows:**
+  ```bat
+  gradlew.bat :app:testDebugUnitTest :core:domain:testAndroidHostTest :composeApp:testAndroidHostTest
+  ```
+
+---
+
+## Current Limitations
+
+- **Production Cloud Sync Backend Not Configured:** The sync queue, idempotency keys, state machine, and retry logic are implemented locally, but `UnconfiguredRemoteSyncGateway` is currently active until a production backend service is integrated. All local transactions safely remain `PENDING` on-device and work fully offline.
+- **Android-First Delivery (iOS Bindings Pending):** Shared UI (`:composeApp`) and financial domain (`:core:domain`) compile as Kotlin Multiplatform modules, while iOS-specific storage, speech, and Keychain bindings are not yet implemented (`MainViewController.kt` is currently a UI entry shell).
+- **Legacy Files Temporarily Retained:** Pre-redesign UI/domain compatibility files in `:app` are intentionally retained during the incremental migration and will be cleaned up in a dedicated cleanup milestone.
+- **Robolectric Offline/Rate-Limit Sensitivity:** `ExampleRobolectricTest` downloads Android framework jars from Maven Central on first run; in restricted or rate-limited CI/container environments, run the bundled-SQLite and JVM test suites listed above.
