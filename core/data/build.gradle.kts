@@ -15,6 +15,7 @@ kotlin {
         namespace = "com.shivapeddi.simpbook.core.data"
         compileSdk = 36
         minSdk = 24
+        withHostTest {}
     }
 
     iosArm64()
@@ -36,6 +37,7 @@ kotlin {
         commonTest.dependencies {
             implementation(kotlin("test"))
             implementation(libs.kotlinx.coroutines.test)
+            implementation(libs.ktor.client.mock)
         }
         androidMain.dependencies {
             implementation(libs.kotlinx.coroutines.android)

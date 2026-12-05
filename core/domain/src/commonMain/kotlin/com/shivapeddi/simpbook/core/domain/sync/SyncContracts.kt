@@ -11,6 +11,9 @@ enum class SyncFailureReason {
     AUTHENTICATION_REQUIRED,
     SERVER_ERROR,
     INVALID_ACKNOWLEDGEMENT,
+    PERMANENT_CONFLICT,
+    MERCHANT_OWNERSHIP_BLOCKED,
+    MERCHANT_NOT_ACTIVE,
     UNKNOWN_ERROR
 }
 
@@ -84,6 +87,23 @@ sealed interface RemoteSyncAckResult {
         val reason: SyncFailureReason,
         val message: String
     ) : RemoteSyncAckResult
+
+    /**
+     * Server rejected the mutation with a non-retryable conflict (e.g., SQLSTATE 40901/40902/40903).
+     * Local financial records are never deleted; the queue item is quarantined in [SyncStatus.CONFLICT].
+     */
+    data class PermanentConflict(
+        val errorCode: String,
+        val message: String
+    ) : RemoteSyncAckResult
+
+    /**
+     * Synchronization is blocked due to unconfirmed first-time binding, merchant identity mismatch,
+     * or non-active merchant account status. Local data remains completely untouched.
+     */
+    data class OwnershipBlocked(
+        val reason: String
+    ) : RemoteSyncAckResult
 }
 
 /**
@@ -127,8 +147,9 @@ data class SyncTransition(
  *
  * Guarantees:
  * - Never transitions to [SyncStatus.SYNCED] without a valid [RemoteSyncAckResult.Acknowledged].
- * - Never marks records [SyncStatus.SYNCED] when offline, unconfigured, or on invalid receipt.
- * - Retains retryable [SyncStatus.FAILED] state with incremented retryCount on errors.
+ * - Never marks records [SyncStatus.SYNCED] when offline, unconfigured, ownership-blocked, or on invalid receipt.
+ * - Retains retryable [SyncStatus.FAILED] state with incremented retryCount on transient errors.
+ * - Quarantines non-retryable conflicts into [SyncStatus.CONFLICT] without deleting local ledger records.
  */
 object SyncStateMachine {
 
@@ -143,6 +164,7 @@ object SyncStateMachine {
             SyncStatus.SYNCED -> SyncStatus.PENDING
             SyncStatus.PENDING -> SyncStatus.PENDING
             SyncStatus.FAILED -> SyncStatus.FAILED
+            SyncStatus.CONFLICT -> SyncStatus.CONFLICT
         }
 
         return when (result) {
@@ -199,10 +221,35 @@ object SyncStateMachine {
                     newStatus = SyncStatus.FAILED,
                     newRetryCount = safeRetryCount + 1,
                     shouldPersistUpdate = true,
-                    shouldHaltBatch = result.reason == SyncFailureReason.AUTHENTICATION_REQUIRED,
+                    shouldHaltBatch = result.reason == SyncFailureReason.AUTHENTICATION_REQUIRED ||
+                        result.reason == SyncFailureReason.MERCHANT_NOT_ACTIVE,
                     wasAcknowledged = false,
                     wasDuplicateAck = false,
                     failureReason = result.reason
+                )
+            }
+
+            is RemoteSyncAckResult.PermanentConflict -> {
+                SyncTransition(
+                    newStatus = SyncStatus.CONFLICT,
+                    newRetryCount = safeRetryCount + 1,
+                    shouldPersistUpdate = true,
+                    shouldHaltBatch = false,
+                    wasAcknowledged = false,
+                    wasDuplicateAck = false,
+                    failureReason = SyncFailureReason.PERMANENT_CONFLICT
+                )
+            }
+
+            is RemoteSyncAckResult.OwnershipBlocked -> {
+                SyncTransition(
+                    newStatus = preservedUnconfirmedStatus,
+                    newRetryCount = safeRetryCount,
+                    shouldPersistUpdate = false,
+                    shouldHaltBatch = true,
+                    wasAcknowledged = false,
+                    wasDuplicateAck = false,
+                    failureReason = SyncFailureReason.MERCHANT_OWNERSHIP_BLOCKED
                 )
             }
         }
@@ -221,8 +268,15 @@ data class SyncBatchSummary(
     val failedRetryableCount: Int,
     val remainingPendingCount: Int,
     val lastFailureReason: SyncFailureReason? = null,
-    val message: String
+    val message: String,
+    val conflictCount: Int = 0,
+    val ownershipBlocked: Boolean = false
 ) {
     val isFullySynced: Boolean
-        get() = backendConfigured && !isOffline && failedRetryableCount == 0 && remainingPendingCount == 0
+        get() = backendConfigured &&
+            !isOffline &&
+            !ownershipBlocked &&
+            failedRetryableCount == 0 &&
+            conflictCount == 0 &&
+            remainingPendingCount == 0
 }

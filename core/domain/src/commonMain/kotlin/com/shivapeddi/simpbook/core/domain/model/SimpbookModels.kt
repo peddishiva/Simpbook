@@ -117,7 +117,8 @@ enum class TransactionType(
 enum class SyncStatus(val label: String) {
     PENDING("Pending Sync"),
     SYNCED("Backed Up"),
-    FAILED("Retry Queued")
+    FAILED("Retry Queued"),
+    CONFLICT("Sync Conflict")
 }
 
 /**
@@ -138,7 +139,8 @@ data class LedgerAccount(
     val villageOrNotes: String,
     val createdAtEpochMs: Long,
     val updatedAtEpochMs: Long,
-    val syncStatus: SyncStatus = SyncStatus.PENDING
+    val syncStatus: SyncStatus = SyncStatus.PENDING,
+    val idempotencyKey: String = ""
 )
 
 /**
@@ -247,14 +249,16 @@ data class AuditLogEntry(
  */
 data class SyncQueueEntry(
     val id: String,
-    val entityType: String, // ACCOUNT, TRANSACTION, AUDIT_LOG
+    val entityType: String, // ACCOUNT, TRANSACTION, TRANSACTION_CORRECTION
     val entityId: String,
     val idempotencyKey: String,
     val payloadJson: String,
     val status: SyncStatus,
     val retryCount: Int,
     val lastAttemptEpochMs: Long?,
-    val createdAtEpochMs: Long
+    val createdAtEpochMs: Long,
+    val lastError: String? = null,
+    val serverReceiptId: String? = null
 )
 
 /**

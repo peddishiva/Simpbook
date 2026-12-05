@@ -10,4 +10,8 @@
     <exclude
         domain="file"
         path="datastore/simpbook_merchant_prefs.preferences_pb" />
+    <!-- Exclude device-bound Android Keystore encrypted cloud auth session tokens -->
+    <exclude
+        domain="file"
+        path="datastore/simpbook_cloud_session.preferences_pb" />
 </full-backup-content>

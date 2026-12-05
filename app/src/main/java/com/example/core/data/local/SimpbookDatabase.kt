@@ -56,6 +56,9 @@ interface SimpbookDao {
     @Query("SELECT * FROM audit_logs WHERE accountId = :accountId ORDER BY timestampEpochMs DESC")
     fun observeAuditLogsForAccount(accountId: String): Flow<List<AuditLogEntity>>
 
+    @Query("SELECT * FROM audit_logs WHERE transactionId = :transactionId ORDER BY timestampEpochMs ASC LIMIT 1")
+    suspend fun getAuditLogForTransaction(transactionId: String): AuditLogEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAuditLog(auditLog: AuditLogEntity)
 
@@ -65,7 +68,7 @@ interface SimpbookDao {
     @Query(
         """
         SELECT * FROM sync_queue
-        WHERE status != 'SYNCED'
+        WHERE status IN ('PENDING', 'FAILED')
         ORDER BY
             CASE entityType
                 WHEN 'ACCOUNT' THEN 0
@@ -80,8 +83,31 @@ interface SimpbookDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertSyncQueueEntry(entry: SyncQueueEntity)
 
+    @Query("UPDATE sync_queue SET payloadJson = :payloadJson WHERE id = :id")
+    suspend fun updateSyncQueuePayload(id: String, payloadJson: String)
+
     @Query("UPDATE sync_queue SET status = :status, retryCount = :retryCount, lastAttemptEpochMs = :lastAttempt WHERE id = :id")
     suspend fun updateSyncQueueStatus(id: String, status: String, retryCount: Int, lastAttempt: Long)
+
+    @Query(
+        """
+        UPDATE sync_queue
+        SET status = :status,
+            retryCount = :retryCount,
+            lastAttemptEpochMs = :lastAttempt,
+            lastError = :lastError,
+            serverReceiptId = COALESCE(:serverReceiptId, serverReceiptId)
+        WHERE id = :id
+        """
+    )
+    suspend fun updateSyncQueueOutcome(
+        id: String,
+        status: String,
+        retryCount: Int,
+        lastAttempt: Long,
+        lastError: String?,
+        serverReceiptId: String?
+    )
 
     @Query("UPDATE ledger_accounts SET syncStatus = :syncStatus WHERE id = :entityId")
     suspend fun updateAccountSyncStatus(entityId: String, syncStatus: String)
@@ -95,9 +121,48 @@ interface SimpbookDao {
     @Query("UPDATE ledger_transactions SET syncStatus = 'SYNCED' WHERE id = :entityId")
     suspend fun markTransactionSynced(entityId: String)
 
+    @Query("SELECT * FROM sync_metadata WHERE id = 1 LIMIT 1")
+    suspend fun getSyncMetadata(): SyncMetadataEntity?
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertSyncMetadataIfAbsent(metadata: SyncMetadataEntity)
+
+    @Query(
+        """
+        UPDATE sync_metadata
+        SET linkedMerchantId = :merchantId,
+            merchantAccountStatus = :accountStatus,
+            lastVerifiedEpochMs = :verifiedEpochMs,
+            syncBlockedReason = NULL
+        WHERE id = 1 AND linkedMerchantId IS NULL
+        """
+    )
+    suspend fun bindFirstMerchantOnce(
+        merchantId: String,
+        accountStatus: String,
+        verifiedEpochMs: Long
+    ): Int
+
+    @Query(
+        """
+        UPDATE sync_metadata
+        SET merchantAccountStatus = :accountStatus,
+            lastVerifiedEpochMs = :verifiedEpochMs,
+            syncBlockedReason = NULL
+        WHERE id = 1
+        """
+    )
+    suspend fun updateVerifiedMerchantStatus(
+        accountStatus: String,
+        verifiedEpochMs: Long
+    )
+
+    @Query("UPDATE sync_metadata SET syncBlockedReason = :reason WHERE id = 1")
+    suspend fun updateSyncBlockedReason(reason: String?)
+
     /**
      * Atomically updates a sync queue entry and its corresponding local ledger entity status.
-     * Never deletes local financial records on failure or acknowledgement.
+     * Never deletes local financial records on failure, conflict, or acknowledgement.
      */
     @Transaction
     suspend fun applySyncOutcomeTransactional(
@@ -107,13 +172,17 @@ interface SimpbookDao {
         relatedTransactionId: String?,
         newStatus: String,
         retryCount: Int,
-        lastAttemptEpochMs: Long
+        lastAttemptEpochMs: Long,
+        lastError: String? = null,
+        serverReceiptId: String? = null
     ) {
-        updateSyncQueueStatus(
+        updateSyncQueueOutcome(
             id = queueEntryId,
             status = newStatus,
             retryCount = retryCount,
-            lastAttempt = lastAttemptEpochMs
+            lastAttempt = lastAttemptEpochMs,
+            lastError = lastError,
+            serverReceiptId = serverReceiptId
         )
         if (entityType == "ACCOUNT") {
             updateAccountSyncStatus(entityId = entityId, syncStatus = newStatus)
@@ -186,7 +255,8 @@ interface SimpbookDao {
         AccountEntity::class,
         TransactionEntity::class,
         AuditLogEntity::class,
-        SyncQueueEntity::class
+        SyncQueueEntity::class,
+        SyncMetadataEntity::class
     ],
     version = SimpbookDatabase.SCHEMA_VERSION,
     exportSchema = true
@@ -196,7 +266,7 @@ abstract class SimpbookDatabase : RoomDatabase() {
 
     companion object {
         const val DATABASE_NAME = "simpbook_bahi_khata.db"
-        const val SCHEMA_VERSION = 2
+        const val SCHEMA_VERSION = 3
 
         @Volatile
         private var INSTANCE: SimpbookDatabase? = null

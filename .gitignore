@@ -14,13 +14,25 @@
 .gradle/
 .kotlin/
 
-# IDE & OS files
+# IDE, OS & temporary files
 .idea/
+.vscode/
 *.iml
 .DS_Store
 Thumbs.db
 *.hprof
 *.log
+*.tmp
+*.bak
+*.swp
+*~
+
+# Local database artifacts
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
 
 # Local machine & environment configuration
 local.properties
@@ -30,14 +42,17 @@ local.properties
 
 # Signing keystores & private credentials (never commit)
 debug.keystore
+debug.keystore.base64
 *.keystore
 *.keystore.base64
 *.jks
 my-upload-key.jks
+*.p12
+*.pem
 
 # Firebase live project configuration (use app/google-services.example.json as template)
 app/google-services.json
 
-# Google AI Studio workspace metadata (retained locally for AI Studio compatibility)
+# Local workspace metadata (never commit)
 metadata.json
 

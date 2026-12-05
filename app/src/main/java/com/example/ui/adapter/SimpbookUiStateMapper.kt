@@ -264,4 +264,5 @@ fun SyncStatus.toShared(): LedgerSyncStatus = when (this) {
     SyncStatus.PENDING -> LedgerSyncStatus.PENDING
     SyncStatus.SYNCED -> LedgerSyncStatus.SYNCED
     SyncStatus.FAILED -> LedgerSyncStatus.FAILED
+    SyncStatus.CONFLICT -> LedgerSyncStatus.FAILED
 }

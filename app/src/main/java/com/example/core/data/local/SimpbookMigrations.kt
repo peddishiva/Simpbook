@@ -46,7 +46,66 @@ object SimpbookMigrations {
         }
     }
 
+    /**
+     * Schema v2 -> v3 (strictly non-destructive, additive + idempotencyKey backfill):
+     * 1. Adds `idempotencyKey` and `serverSyncSeq` to `ledger_accounts`.
+     * 2. Backfills `ledger_accounts.idempotencyKey` from existing `sync_queue` entries (preserving
+     *    existing account idempotency keys) with deterministic fallback `'acc_create_' || id`
+     *    BEFORE creating the unique index.
+     * 3. Creates unique index `index_ledger_accounts_idempotencyKey`.
+     * 4. Adds `serverSyncSeq` to `ledger_transactions` and `audit_logs`.
+     * 5. Adds `lastError` and `serverReceiptId` to `sync_queue`.
+     * 6. Creates singleton `sync_metadata` table and seeds row `id = 1` via `INSERT OR IGNORE`.
+     *
+     * Financial Safety Guarantee:
+     * Zero DROP, DELETE, TRUNCATE, or REPLACE statements; zero mutation of any account balance,
+     * transaction, audit log, or sync queue record.
+     */
+    internal val MIGRATION_2_3_STATEMENTS: List<String> = listOf(
+        "ALTER TABLE `ledger_accounts` ADD COLUMN `idempotencyKey` TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE `ledger_accounts` ADD COLUMN `serverSyncSeq` INTEGER",
+        "UPDATE `ledger_accounts` " +
+            "SET `idempotencyKey` = COALESCE(" +
+            "(SELECT sq.`idempotencyKey` FROM `sync_queue` AS sq " +
+            "WHERE sq.`entityType` = 'ACCOUNT' AND sq.`entityId` = `ledger_accounts`.`id` " +
+            "AND TRIM(sq.`idempotencyKey`) != '' ORDER BY sq.`createdAtEpochMs` ASC LIMIT 1), " +
+            "'acc_create_' || `ledger_accounts`.`id`" +
+            ") WHERE TRIM(`idempotencyKey`) = ''",
+        "CREATE UNIQUE INDEX IF NOT EXISTS `index_ledger_accounts_idempotencyKey` " +
+            "ON `ledger_accounts` (`idempotencyKey`)",
+        "ALTER TABLE `ledger_transactions` ADD COLUMN `serverSyncSeq` INTEGER",
+        "ALTER TABLE `audit_logs` ADD COLUMN `serverSyncSeq` INTEGER",
+        "ALTER TABLE `sync_queue` ADD COLUMN `lastError` TEXT",
+        "ALTER TABLE `sync_queue` ADD COLUMN `serverReceiptId` TEXT",
+        "CREATE TABLE IF NOT EXISTS `sync_metadata` (" +
+            "`id` INTEGER NOT NULL, " +
+            "`linkedMerchantId` TEXT, " +
+            "`lastPullSyncSeq` INTEGER NOT NULL DEFAULT 0, " +
+            "`lastPushEpochMs` INTEGER, " +
+            "`lastPullEpochMs` INTEGER, " +
+            "`lastVerifiedEpochMs` INTEGER, " +
+            "`merchantAccountStatus` TEXT, " +
+            "`syncBlockedReason` TEXT, " +
+            "PRIMARY KEY(`id`))",
+        "INSERT OR IGNORE INTO `sync_metadata` (`id`, `lastPullSyncSeq`) VALUES (1, 0)"
+    )
+
+    val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            for (sql in MIGRATION_2_3_STATEMENTS) {
+                db.execSQL(sql)
+            }
+        }
+
+        override fun migrate(connection: SQLiteConnection) {
+            for (sql in MIGRATION_2_3_STATEMENTS) {
+                connection.execSQL(sql)
+            }
+        }
+    }
+
     val ALL_MIGRATIONS: Array<Migration> = arrayOf(
-        MIGRATION_1_2
+        MIGRATION_1_2,
+        MIGRATION_2_3
     )
 }

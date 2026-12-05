@@ -316,15 +316,58 @@ class SimpbookFreshInstallAndSeedingTest {
 
         override fun observeAuditLogsForAccount(accountId: String): Flow<List<AuditLogEntity>> =
             tick.map { readAuditLogs(accountId) }
+        override suspend fun getAuditLogForTransaction(transactionId: String): AuditLogEntity? =
+            conn.prepare("SELECT * FROM audit_logs WHERE transactionId = ? ORDER BY timestampEpochMs ASC LIMIT 1").use { s ->
+                s.bindText(1, transactionId)
+                if (s.step()) {
+                    AuditLogEntity(
+                        id = s.getText(0),
+                        accountId = s.getText(1),
+                        transactionId = s.getText(2),
+                        actionType = s.getText(3),
+                        summary = s.getText(4),
+                        previousAmountPaise = if (s.isNull(5)) null else s.getLong(5),
+                        newAmountPaise = s.getLong(6),
+                        timestampEpochMs = s.getLong(7)
+                    )
+                } else null
+            }
         override suspend fun insertAuditLog(auditLog: AuditLogEntity) { insertAuditRaw(auditLog); touch() }
 
         override fun observeSyncQueue(): Flow<List<SyncQueueEntity>> = tick.map { readAllSync() }
         override suspend fun getPendingSyncQueue(): List<SyncQueueEntity> =
-            readAllSync().filter { it.status != "SYNCED" }.sortedBy { it.createdAtEpochMs }
+            readAllSync().filter { it.status == "PENDING" || it.status == "FAILED" }.sortedBy { it.createdAtEpochMs }
         override suspend fun insertSyncQueueEntry(entry: SyncQueueEntity) { insertSyncRaw(entry); touch() }
+        override suspend fun updateSyncQueuePayload(id: String, payloadJson: String) {
+            conn.prepare("UPDATE sync_queue SET payloadJson = ? WHERE id = ?").use { s ->
+                s.bindText(1, payloadJson); s.bindText(2, id); s.step()
+            }
+            touch()
+        }
         override suspend fun updateSyncQueueStatus(id: String, status: String, retryCount: Int, lastAttempt: Long) {
             conn.prepare("UPDATE sync_queue SET status = ?, retryCount = ?, lastAttemptEpochMs = ? WHERE id = ?").use { s ->
                 s.bindText(1, status); s.bindLong(2, retryCount.toLong()); s.bindLong(3, lastAttempt); s.bindText(4, id); s.step()
+            }
+            touch()
+        }
+        override suspend fun updateSyncQueueOutcome(
+            id: String,
+            status: String,
+            retryCount: Int,
+            lastAttempt: Long,
+            lastError: String?,
+            serverReceiptId: String?
+        ) {
+            conn.prepare(
+                "UPDATE sync_queue SET status = ?, retryCount = ?, lastAttemptEpochMs = ?, lastError = ?, serverReceiptId = COALESCE(?, serverReceiptId) WHERE id = ?"
+            ).use { s ->
+                s.bindText(1, status)
+                s.bindLong(2, retryCount.toLong())
+                s.bindLong(3, lastAttempt)
+                if (lastError == null) s.bindNull(4) else s.bindText(4, lastError)
+                if (serverReceiptId == null) s.bindNull(5) else s.bindText(5, serverReceiptId)
+                s.bindText(6, id)
+                s.step()
             }
             touch()
         }
@@ -342,6 +385,11 @@ class SimpbookFreshInstallAndSeedingTest {
         }
         override suspend fun markAccountSynced(entityId: String) = updateAccountSyncStatus(entityId, "SYNCED")
         override suspend fun markTransactionSynced(entityId: String) = updateTransactionSyncStatus(entityId, "SYNCED")
+        override suspend fun getSyncMetadata(): com.example.core.data.local.SyncMetadataEntity? = null
+        override suspend fun insertSyncMetadataIfAbsent(metadata: com.example.core.data.local.SyncMetadataEntity) {}
+        override suspend fun bindFirstMerchantOnce(merchantId: String, accountStatus: String, verifiedEpochMs: Long): Int = 0
+        override suspend fun updateVerifiedMerchantStatus(accountStatus: String, verifiedEpochMs: Long) {}
+        override suspend fun updateSyncBlockedReason(reason: String?) {}
 
         override suspend fun createAccountTransactional(account: AccountEntity, syncEntry: SyncQueueEntity) {
             inTx { insertAccountRaw(account); insertSyncRaw(syncEntry) }
@@ -381,12 +429,12 @@ class SimpbookFreshInstallAndSeedingTest {
 
         private fun insertAccountRaw(a: AccountEntity) {
             conn.prepare(
-                "INSERT INTO ledger_accounts (id,pageNumber,name,phoneNumber,accountType,openingBalancePaise,villageOrNotes,createdAtEpochMs,updatedAtEpochMs,syncStatus) VALUES (?,?,?,?,?,?,?,?,?,?)"
+                "INSERT INTO ledger_accounts (id,pageNumber,name,phoneNumber,accountType,openingBalancePaise,villageOrNotes,createdAtEpochMs,updatedAtEpochMs,syncStatus,idempotencyKey) VALUES (?,?,?,?,?,?,?,?,?,?,?)"
             ).use { s ->
                 s.bindText(1, a.id); s.bindLong(2, a.pageNumber.toLong()); s.bindText(3, a.name)
                 s.bindText(4, a.phoneNumber); s.bindText(5, a.accountType); s.bindLong(6, a.openingBalancePaise)
                 s.bindText(7, a.villageOrNotes); s.bindLong(8, a.createdAtEpochMs); s.bindLong(9, a.updatedAtEpochMs)
-                s.bindText(10, a.syncStatus); s.step()
+                s.bindText(10, a.syncStatus); s.bindText(11, a.idempotencyKey); s.step()
             }
         }
 
@@ -419,13 +467,16 @@ class SimpbookFreshInstallAndSeedingTest {
 
         private fun insertSyncRaw(e: SyncQueueEntity) {
             conn.prepare(
-                "INSERT OR IGNORE INTO sync_queue (id,entityType,entityId,idempotencyKey,payloadJson,status,retryCount,lastAttemptEpochMs,createdAtEpochMs) VALUES (?,?,?,?,?,?,?,?,?)"
+                "INSERT OR IGNORE INTO sync_queue (id,entityType,entityId,idempotencyKey,payloadJson,status,retryCount,lastAttemptEpochMs,createdAtEpochMs,lastError,serverReceiptId) VALUES (?,?,?,?,?,?,?,?,?,?,?)"
             ).use { s ->
                 s.bindText(1, e.id); s.bindText(2, e.entityType); s.bindText(3, e.entityId)
                 s.bindText(4, e.idempotencyKey); s.bindText(5, e.payloadJson); s.bindText(6, e.status)
                 s.bindLong(7, e.retryCount.toLong())
                 if (e.lastAttemptEpochMs == null) s.bindNull(8) else s.bindLong(8, e.lastAttemptEpochMs)
-                s.bindLong(9, e.createdAtEpochMs); s.step()
+                s.bindLong(9, e.createdAtEpochMs)
+                if (e.lastError == null) s.bindNull(10) else s.bindText(10, e.lastError)
+                if (e.serverReceiptId == null) s.bindNull(11) else s.bindText(11, e.serverReceiptId)
+                s.step()
             }
         }
 
@@ -493,7 +544,9 @@ class SimpbookFreshInstallAndSeedingTest {
                             status = s.getText(5),
                             retryCount = s.getLong(6).toInt(),
                             lastAttemptEpochMs = if (s.isNull(7)) null else s.getLong(7),
-                            createdAtEpochMs = s.getLong(8)
+                            createdAtEpochMs = s.getLong(8),
+                            lastError = if (s.isNull(9)) null else s.getText(9),
+                            serverReceiptId = if (s.isNull(10)) null else s.getText(10)
                         )
                     )
                 }
@@ -504,7 +557,7 @@ class SimpbookFreshInstallAndSeedingTest {
             id = s.getText(0), pageNumber = s.getLong(1).toInt(), name = s.getText(2),
             phoneNumber = s.getText(3), accountType = s.getText(4), openingBalancePaise = s.getLong(5),
             villageOrNotes = s.getText(6), createdAtEpochMs = s.getLong(7), updatedAtEpochMs = s.getLong(8),
-            syncStatus = s.getText(9)
+            syncStatus = s.getText(9), idempotencyKey = s.getText(10)
         )
 
         private fun readTx(s: SQLiteStatement) = TransactionEntity(

@@ -69,7 +69,10 @@ Simpbook/
 │   └── data/                # KMP data module scaffolding (Room/Ktor/DataStore dependencies configured)
 ├── gradle/                  # Version catalog (libs.versions.toml) and Gradle wrapper
 ├── gradlew / gradlew.bat    # Unix and Windows Gradle wrapper scripts
-├── .env.example             # Environment variable notes (no client GEMINI_API_KEY required)
+├── supabase/
+│   ├── migrations/          # Versioned PostgreSQL + RLS + SECURITY INVOKER RPC migrations
+│   └── verification/        # Transactional SQL security & RLS verification scripts
+├── .env.example             # Placeholder environment variables (Supabase sync; no GEMINI_API_KEY needed)
 └── settings.gradle.kts      # Multi-module Gradle configuration
 ```
 
@@ -117,6 +120,39 @@ Simpbook runs fully offline for ledger accounts, manual entry, search, PIN lock,
 
 > **Build resilience:** Both `gradle.properties` (`googleServices.missing.passthrough=true`) and `app/build.gradle.kts` (`MissingGoogleServicesStrategy.WARN`) allow local compilation and unit tests to succeed even when `app/google-services.json` is not yet present.
 
+### 3. Supabase Cloud Sync Setup (Optional — Backend Schema Ready, Client Integration Pending)
+Offline local ledger operations never require a Supabase account or network connectivity. When you are ready to provision optional cloud backup and multi-device sync using a dedicated Supabase project:
+
+1. **Create a Dedicated Supabase Project**
+   - Create a dedicated Supabase project for Simpbook (recommended region: **Mumbai / `ap-south-1`** for Indian Kirana merchants).
+2. **Configure Email OTP Authentication**
+   - In **Supabase Dashboard → Authentication → Providers → Email**, enable Email OTP sign-in.
+   - In **Authentication → Email Templates**, ensure the sign-in template renders `{{ .Token }}` (6-digit OTP code) for frictionless mobile entry without deep-link magic links.
+3. **Apply the Versioned SQL Migration**
+   - Open **Supabase Dashboard → SQL Editor** (or use Supabase CLI) and execute:
+     ```text
+     supabase/migrations/20261205000100_simpbook_cloud_sync.sql
+     ```
+   - This creates the non-exposed `ledger` schema (`merchants`, `ledger_accounts`, `ledger_transactions`, `audit_logs`), `FORCE ROW LEVEL SECURITY` policies, immutability/deferred-pair triggers, and nine validated `public.rpc_*` (`SECURITY INVOKER`) functions.
+4. **CRITICAL — Keep `ledger` Out of PostgREST Exposed Schemas**
+   - Go to **Supabase Dashboard → Project Settings → Data API → Exposed Schemas**.
+   - Verify that **`ledger` is NOT listed** in Exposed Schemas (keep only `public` exposed, or `public` plus `graphql_public` if unused).
+   - **Why this matters:** Base financial tables live in `ledger` while all client calls go through the nine validated `SECURITY INVOKER` RPCs in `public`. Keeping `ledger` unexposed prevents PostgREST from auto-generating direct REST endpoints (`/rest/v1/merchants`, `/rest/v1/ledger_transactions`, etc.), closing direct table-write bypass vectors while still enforcing `FORCE ROW LEVEL SECURITY` inside every RPC.
+5. **Run the Security & RLS Verification Script**
+   - In **Supabase Dashboard → SQL Editor**, execute:
+     ```text
+     supabase/verification/001_verify_rls_and_security.sql
+     ```
+   - The script runs inside `BEGIN; ... ROLLBACK;` so no test users or rows are left behind. Confirm it prints:
+     `ALL SIMPBOOK PHASE 3A SECURITY & RLS CHECKS PASSED (18/18 groups)`.
+6. **Configure Client Placeholders (No Secrets in Git)**
+   - In an untracked local `.env` file copied from `.env.example` (or your CI/CD secrets store), set:
+     - `SUPABASE_URL` (your project URL, e.g., `https://<project-ref>.supabase.co`)
+     - `SUPABASE_PUBLISHABLE_KEY` (your project's public publishable / anon key)
+   - **Never** place the Supabase `service_role` / secret key in `.env`, `.env.example`, or Android client code.
+
+> **Current status:** Only Phase 3A (Supabase SQL schema, RLS policies, triggers, RPCs, verification script, and setup docs) is complete. Android/KMP client authentication and `SupabaseRemoteSyncGateway` integration are scheduled for Phases 3B–3E; `UnconfiguredRemoteSyncGateway` remains active until then.
+
 ---
 
 ## Build & Test Commands
@@ -154,7 +190,7 @@ Simpbook runs fully offline for ledger accounts, manual entry, search, PIN lock,
 
 ## Current Limitations
 
-- **Production Cloud Sync Backend Not Configured:** The sync queue, idempotency keys, state machine, and retry logic are implemented locally, but `UnconfiguredRemoteSyncGateway` is currently active until a production backend service is integrated. All local transactions safely remain `PENDING` on-device and work fully offline.
+- **Production Cloud Sync Client Integration Pending (Backend Schema Ready):** The versioned Supabase PostgreSQL schema, `FORCE ROW LEVEL SECURITY` policies, triggers, `SECURITY INVOKER` RPCs, and verification SQL script are prepared in `supabase/` (Phase 3A). The Android/KMP Supabase Auth & `SupabaseRemoteSyncGateway` client integration is not yet implemented, so `UnconfiguredRemoteSyncGateway` remains active and all local transactions safely stay `PENDING` on-device and work fully offline.
 - **Android-First Delivery (iOS Bindings Pending):** Shared UI (`:composeApp`) and financial domain (`:core:domain`) compile as Kotlin Multiplatform modules, while iOS-specific storage, speech, and Keychain bindings are not yet implemented (`MainViewController.kt` is currently a UI entry shell).
 - **Legacy Files Temporarily Retained:** Pre-redesign UI/domain compatibility files in `:app` are intentionally retained during the incremental migration and will be cleaned up in a dedicated cleanup milestone.
 - **Robolectric Offline/Rate-Limit Sensitivity:** `ExampleRobolectricTest` downloads Android framework jars from Maven Central on first run; in restricted or rate-limited CI/container environments, run the bundled-SQLite and JVM test suites listed above.

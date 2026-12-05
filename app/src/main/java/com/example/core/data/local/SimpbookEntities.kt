@@ -1,5 +1,6 @@
 package com.example.core.data.local
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -10,12 +11,14 @@ import com.shivapeddi.simpbook.core.domain.model.LedgerTransaction
 import com.shivapeddi.simpbook.core.domain.model.SyncQueueEntry
 import com.shivapeddi.simpbook.core.domain.model.SyncStatus
 import com.shivapeddi.simpbook.core.domain.model.TransactionType
+import com.shivapeddi.simpbook.core.domain.sync.SyncMetadata
 
 @Entity(
     tableName = "ledger_accounts",
     indices = [
         Index(value = ["pageNumber"], unique = true),
-        Index(value = ["name"])
+        Index(value = ["name"]),
+        Index(value = ["idempotencyKey"], unique = true)
     ]
 )
 data class AccountEntity(
@@ -28,7 +31,9 @@ data class AccountEntity(
     val villageOrNotes: String,
     val createdAtEpochMs: Long,
     val updatedAtEpochMs: Long,
-    val syncStatus: String
+    val syncStatus: String,
+    @ColumnInfo(defaultValue = "''") val idempotencyKey: String = "",
+    val serverSyncSeq: Long? = null
 ) {
     fun toDomain(): LedgerAccount = LedgerAccount(
         id = id,
@@ -40,7 +45,8 @@ data class AccountEntity(
         villageOrNotes = villageOrNotes,
         createdAtEpochMs = createdAtEpochMs,
         updatedAtEpochMs = updatedAtEpochMs,
-        syncStatus = SyncStatus.entries.firstOrNull { it.name == syncStatus } ?: SyncStatus.PENDING
+        syncStatus = SyncStatus.entries.firstOrNull { it.name == syncStatus } ?: SyncStatus.PENDING,
+        idempotencyKey = idempotencyKey
     )
 
     companion object {
@@ -54,7 +60,8 @@ data class AccountEntity(
             villageOrNotes = account.villageOrNotes,
             createdAtEpochMs = account.createdAtEpochMs,
             updatedAtEpochMs = account.updatedAtEpochMs,
-            syncStatus = account.syncStatus.name
+            syncStatus = account.syncStatus.name,
+            idempotencyKey = account.idempotencyKey.ifBlank { "acc_create_${account.id}" }
         )
     }
 }
@@ -82,7 +89,8 @@ data class TransactionEntity(
     val correctionReason: String?,
     val isReversedByCorrection: Boolean,
     val voiceTranscript: String?,
-    val syncStatus: String
+    val syncStatus: String,
+    val serverSyncSeq: Long? = null
 ) {
     fun toDomain(): LedgerTransaction = LedgerTransaction(
         id = id,
@@ -137,7 +145,8 @@ data class AuditLogEntity(
     val summary: String,
     val previousAmountPaise: Long?,
     val newAmountPaise: Long,
-    val timestampEpochMs: Long
+    val timestampEpochMs: Long,
+    val serverSyncSeq: Long? = null
 ) {
     fun toDomain(): AuditLogEntry = AuditLogEntry(
         id = id,
@@ -168,7 +177,9 @@ data class SyncQueueEntity(
     val status: String,
     val retryCount: Int,
     val lastAttemptEpochMs: Long?,
-    val createdAtEpochMs: Long
+    val createdAtEpochMs: Long,
+    val lastError: String? = null,
+    val serverReceiptId: String? = null
 ) {
     fun toDomain(): SyncQueueEntry = SyncQueueEntry(
         id = id,
@@ -179,6 +190,38 @@ data class SyncQueueEntity(
         status = SyncStatus.entries.firstOrNull { it.name == status } ?: SyncStatus.PENDING,
         retryCount = retryCount,
         lastAttemptEpochMs = lastAttemptEpochMs,
-        createdAtEpochMs = createdAtEpochMs
+        createdAtEpochMs = createdAtEpochMs,
+        lastError = lastError,
+        serverReceiptId = serverReceiptId
     )
+}
+
+/**
+ * Singleton metadata row (`id = 1`) storing bound cloud merchant identity, verification status,
+ * and future incremental pull cursor state without altering any financial ledger tables.
+ */
+@Entity(tableName = "sync_metadata")
+data class SyncMetadataEntity(
+    @PrimaryKey val id: Int = SINGLETON_ID,
+    val linkedMerchantId: String? = null,
+    @ColumnInfo(defaultValue = "0") val lastPullSyncSeq: Long = 0L,
+    val lastPushEpochMs: Long? = null,
+    val lastPullEpochMs: Long? = null,
+    val lastVerifiedEpochMs: Long? = null,
+    val merchantAccountStatus: String? = null,
+    val syncBlockedReason: String? = null
+) {
+    fun toDomain(): SyncMetadata = SyncMetadata(
+        linkedMerchantId = linkedMerchantId,
+        lastPullSyncSeq = lastPullSyncSeq,
+        lastPushEpochMs = lastPushEpochMs,
+        lastPullEpochMs = lastPullEpochMs,
+        lastVerifiedEpochMs = lastVerifiedEpochMs,
+        merchantAccountStatus = merchantAccountStatus,
+        syncBlockedReason = syncBlockedReason
+    )
+
+    companion object {
+        const val SINGLETON_ID = 1
+    }
 }

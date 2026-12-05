@@ -5,6 +5,10 @@ import com.example.core.data.local.AuditLogEntity
 import com.example.core.data.local.SimpbookDao
 import com.example.core.data.local.SyncQueueEntity
 import com.example.core.data.local.TransactionEntity
+import com.shivapeddi.simpbook.core.data.sync.AccountOutboxPayloadV2
+import com.shivapeddi.simpbook.core.data.sync.CorrectionOutboxPayloadV2
+import com.shivapeddi.simpbook.core.data.sync.OutboxPayloadCodec
+import com.shivapeddi.simpbook.core.data.sync.TransactionOutboxPayloadV2
 import com.shivapeddi.simpbook.core.domain.finance.FinancialCalculator
 import com.shivapeddi.simpbook.core.domain.model.AccountType
 import com.shivapeddi.simpbook.core.domain.model.AuditLogEntry
@@ -30,7 +34,8 @@ import java.util.UUID
 
 /**
  * Production implementation of [LedgerRepository] backed by Room SQLite with atomic `@Transaction`
- * guarantees, idempotency protection, audit trail logging, and truthful offline-first sync.
+ * guarantees, idempotency protection, audit trail logging, immutable v2 outbox payloads, and
+ * truthful offline-first sync.
  */
 class LedgerRepositoryImpl(
     private val dao: SimpbookDao,
@@ -97,10 +102,17 @@ class LedgerRepositoryImpl(
             if (openingBalancePaise < 0L) {
                 return Result.failure(IllegalArgumentException("Opening balance cannot be negative."))
             }
+            if (openingBalancePaise > OutboxPayloadCodec.MAX_OPENING_BALANCE_PAISE) {
+                return Result.failure(
+                    IllegalArgumentException("Opening balance exceeds maximum allowed ledger limit.")
+                )
+            }
 
             val now = clock()
             val nextPageNumber = dao.getMaxPageNumber() + 1
             val accountId = "acc_${UUID.randomUUID()}"
+            val idempotencyKey = "acc_create_$accountId"
+            val cleanNotes = villageOrNotes.trim()
 
             val account = LedgerAccount(
                 id = accountId,
@@ -109,26 +121,33 @@ class LedgerRepositoryImpl(
                 phoneNumber = phoneNumber.trim(),
                 accountType = accountType,
                 openingBalancePaise = openingBalancePaise,
-                villageOrNotes = villageOrNotes.trim(),
+                villageOrNotes = cleanNotes,
                 createdAtEpochMs = now,
                 updatedAtEpochMs = now,
-                syncStatus = SyncStatus.PENDING
+                syncStatus = SyncStatus.PENDING,
+                idempotencyKey = idempotencyKey
             )
 
-            val payloadJson = encodeJsonObject(
-                "id" to account.id,
-                "pageNumber" to account.pageNumber,
-                "name" to account.name,
-                "accountType" to account.accountType.name,
-                "openingBalancePaise" to account.openingBalancePaise,
-                "createdAtEpochMs" to account.createdAtEpochMs
+            // Immutable creation snapshot: strictly excludes phoneNumber and freezes updatedAtEpochMs == now.
+            val payloadJson = OutboxPayloadCodec.encodeAccount(
+                AccountOutboxPayloadV2(
+                    id = account.id,
+                    idempotencyKey = idempotencyKey,
+                    pageNumber = account.pageNumber,
+                    name = account.name,
+                    accountType = account.accountType.name,
+                    openingBalancePaise = account.openingBalancePaise,
+                    villageOrNotes = account.villageOrNotes,
+                    createdAtEpochMs = account.createdAtEpochMs,
+                    updatedAtEpochMs = account.createdAtEpochMs
+                )
             )
 
             val syncEntry = SyncQueueEntity(
                 id = "sync_${UUID.randomUUID()}",
                 entityType = "ACCOUNT",
                 entityId = account.id,
-                idempotencyKey = "acc_create_${account.id}",
+                idempotencyKey = idempotencyKey,
                 payloadJson = payloadJson,
                 status = SyncStatus.PENDING.name,
                 retryCount = 0,
@@ -216,15 +235,21 @@ class LedgerRepositoryImpl(
                 timestampEpochMs = now
             )
 
-            val payloadJson = encodeJsonObject(
-                "id" to transaction.id,
-                "idempotencyKey" to transaction.idempotencyKey,
-                "accountId" to transaction.accountId,
-                "type" to transaction.type.name,
-                "amountPaise" to transaction.amountPaise,
-                "itemDescription" to transaction.itemDescription,
-                "transactionDateEpochMs" to transaction.transactionDateEpochMs,
-                "isBackdated" to transaction.isBackdated
+            // Immutable v2 payload aligned with public.rpc_sync_record_transaction (excludes voiceTranscript).
+            val payloadJson = OutboxPayloadCodec.encodeTransaction(
+                TransactionOutboxPayloadV2(
+                    id = transaction.id,
+                    accountId = transaction.accountId,
+                    idempotencyKey = transaction.idempotencyKey,
+                    type = transaction.type.name,
+                    amountPaise = transaction.amountPaise,
+                    itemDescription = transaction.itemDescription,
+                    transactionDateEpochMs = transaction.transactionDateEpochMs,
+                    createdAtEpochMs = transaction.createdAtEpochMs,
+                    isBackdated = transaction.isBackdated,
+                    auditLogId = auditLog.id,
+                    auditSummary = auditLog.summary
+                )
             )
 
             val syncEntry = SyncQueueEntity(
@@ -266,6 +291,13 @@ class LedgerRepositoryImpl(
 
             if (originalEntity.isReversedByCorrection) {
                 return Result.failure(IllegalStateException("This entry has already been corrected."))
+            }
+
+            // Local parity with Phase 3A SQLSTATE 40902 (CONFLICT_CANNOT_CORRECT_CORRECTION).
+            if (originalEntity.correctsTransactionId != null) {
+                return Result.failure(
+                    IllegalStateException("A correction entry cannot be corrected again.")
+                )
             }
 
             val trimmedReason = correctionReason.trim()
@@ -323,14 +355,23 @@ class LedgerRepositoryImpl(
                 timestampEpochMs = now
             )
 
-            val payloadJson = encodeJsonObject(
-                "id" to correctionTx.id,
-                "idempotencyKey" to correctionTx.idempotencyKey,
-                "correctsTransactionId" to originalTransactionId,
-                "accountId" to correctionTx.accountId,
-                "type" to correctionTx.type.name,
-                "amountPaise" to correctionTx.amountPaise,
-                "correctionReason" to trimmedReason
+            // Immutable v2 payload aligned 1-to-1 with public.rpc_sync_record_correction.
+            val payloadJson = OutboxPayloadCodec.encodeCorrection(
+                CorrectionOutboxPayloadV2(
+                    correctionId = correctionTx.id,
+                    originalTransactionId = originalTransactionId,
+                    accountId = correctionTx.accountId,
+                    idempotencyKey = correctionTx.idempotencyKey,
+                    newType = correctionTx.type.name,
+                    newAmountPaise = correctionTx.amountPaise,
+                    newItemDescription = correctionTx.itemDescription,
+                    correctionReason = trimmedReason,
+                    transactionDateEpochMs = correctionTx.transactionDateEpochMs,
+                    createdAtEpochMs = correctionTx.createdAtEpochMs,
+                    isBackdated = correctionTx.isBackdated,
+                    auditLogId = auditLog.id,
+                    auditSummary = auditLog.summary
+                )
             )
 
             val syncEntry = SyncQueueEntity(
@@ -358,6 +399,98 @@ class LedgerRepositoryImpl(
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    /**
+     * Non-destructively upgrades legacy pre-v3 (`schemaVersion != 2`) pending outbox rows to
+     * canonical immutable v2 payloads so migrated devices can sync cleanly without payload drift.
+     * Already-v2 payloads are never touched.
+     */
+    suspend fun hydrateLegacyOutboxPayloads(): Int {
+        var upgradedCount = 0
+        val pendingItems = dao.getPendingSyncQueue()
+        for (item in pendingItems) {
+            if (OutboxPayloadCodec.isCurrentSchemaVersion(item.payloadJson)) {
+                continue
+            }
+            val upgradedPayload = when (item.entityType) {
+                "ACCOUNT" -> {
+                    val account = dao.getAccountById(item.entityId) ?: continue
+                    val stableKey = item.idempotencyKey.ifBlank {
+                        account.idempotencyKey.ifBlank { "acc_create_${account.id}" }
+                    }
+                    OutboxPayloadCodec.encodeAccount(
+                        AccountOutboxPayloadV2(
+                            id = account.id,
+                            idempotencyKey = stableKey,
+                            pageNumber = account.pageNumber,
+                            name = account.name,
+                            accountType = account.accountType,
+                            openingBalancePaise = account.openingBalancePaise,
+                            villageOrNotes = account.villageOrNotes,
+                            createdAtEpochMs = account.createdAtEpochMs,
+                            updatedAtEpochMs = account.createdAtEpochMs
+                        )
+                    )
+                }
+                "TRANSACTION" -> {
+                    val tx = dao.getTransactionById(item.entityId) ?: continue
+                    val audit = dao.getAuditLogForTransaction(tx.id)
+                    val auditId = audit?.id ?: "audit_legacy_${tx.id}"
+                    val auditSummary = audit?.summary?.takeIf { it.isNotBlank() }
+                        ?: "Recorded ${tx.type} (${tx.itemDescription})"
+                    OutboxPayloadCodec.encodeTransaction(
+                        TransactionOutboxPayloadV2(
+                            id = tx.id,
+                            accountId = tx.accountId,
+                            idempotencyKey = item.idempotencyKey.ifBlank { tx.idempotencyKey },
+                            type = tx.type,
+                            amountPaise = tx.amountPaise,
+                            itemDescription = tx.itemDescription.ifBlank { tx.type },
+                            transactionDateEpochMs = tx.transactionDateEpochMs,
+                            createdAtEpochMs = tx.createdAtEpochMs,
+                            isBackdated = tx.isBackdated,
+                            auditLogId = auditId,
+                            auditSummary = auditSummary
+                        )
+                    )
+                }
+                "TRANSACTION_CORRECTION" -> {
+                    val corr = dao.getTransactionById(item.entityId) ?: continue
+                    val originalId = corr.correctsTransactionId
+                        ?: OutboxPayloadCodec.extractOriginalTransactionIdOrNull(item.payloadJson)
+                        ?: continue
+                    val audit = dao.getAuditLogForTransaction(corr.id)
+                    val auditId = audit?.id ?: "audit_legacy_${corr.id}"
+                    val auditSummary = audit?.summary?.takeIf { it.isNotBlank() }
+                        ?: "Corrected entry ${originalId}"
+                    val reason = corr.correctionReason?.takeIf { it.isNotBlank() } ?: "Correction"
+                    OutboxPayloadCodec.encodeCorrection(
+                        CorrectionOutboxPayloadV2(
+                            correctionId = corr.id,
+                            originalTransactionId = originalId,
+                            accountId = corr.accountId,
+                            idempotencyKey = item.idempotencyKey.ifBlank { corr.idempotencyKey },
+                            newType = corr.type,
+                            newAmountPaise = corr.amountPaise,
+                            newItemDescription = corr.itemDescription.ifBlank { corr.type },
+                            correctionReason = reason,
+                            transactionDateEpochMs = corr.transactionDateEpochMs,
+                            createdAtEpochMs = corr.createdAtEpochMs,
+                            isBackdated = corr.isBackdated,
+                            auditLogId = auditId,
+                            auditSummary = auditSummary
+                        )
+                    )
+                }
+                else -> null
+            }
+            if (upgradedPayload != null) {
+                dao.updateSyncQueuePayload(id = item.id, payloadJson = upgradedPayload)
+                upgradedCount++
+            }
+        }
+        return upgradedCount
     }
 
     override suspend fun syncPendingQueue(): Result<SyncBatchSummary> {
@@ -404,10 +537,12 @@ class LedgerRepositoryImpl(
 
                 var backendConfigured = true
                 var isOffline = false
+                var ownershipBlocked = false
                 var attemptedCount = 0
                 var acknowledgedCount = 0
                 var duplicateAcknowledgedCount = 0
                 var failedRetryableCount = 0
+                var conflictCount = 0
                 var lastFailureReason: SyncFailureReason? = null
                 var lastFailureMessage: String? = null
 
@@ -442,6 +577,9 @@ class LedgerRepositoryImpl(
                         result = ackResult
                     )
 
+                    var persistedError: String? = null
+                    var persistedReceiptId: String? = null
+
                     when (ackResult) {
                         is RemoteSyncAckResult.BackendNotConfigured -> {
                             backendConfigured = false
@@ -456,6 +594,8 @@ class LedgerRepositoryImpl(
                             attemptedCount++
                             if (transition.wasAcknowledged) {
                                 acknowledgedCount++
+                                persistedReceiptId = ackResult.serverReceiptId
+                                persistedError = null
                                 if (transition.wasDuplicateAck) {
                                     duplicateAcknowledgedCount++
                                 }
@@ -463,6 +603,7 @@ class LedgerRepositoryImpl(
                                 failedRetryableCount++
                                 lastFailureReason = transition.failureReason
                                 lastFailureMessage = "Backend returned an invalid acknowledgement receipt."
+                                persistedError = lastFailureMessage
                             }
                         }
                         is RemoteSyncAckResult.RetryableFailure -> {
@@ -470,6 +611,19 @@ class LedgerRepositoryImpl(
                             failedRetryableCount++
                             lastFailureReason = ackResult.reason
                             lastFailureMessage = ackResult.message
+                            persistedError = ackResult.message
+                        }
+                        is RemoteSyncAckResult.PermanentConflict -> {
+                            attemptedCount++
+                            conflictCount++
+                            lastFailureReason = SyncFailureReason.PERMANENT_CONFLICT
+                            lastFailureMessage = "${ackResult.errorCode}: ${ackResult.message}"
+                            persistedError = lastFailureMessage
+                        }
+                        is RemoteSyncAckResult.OwnershipBlocked -> {
+                            ownershipBlocked = true
+                            lastFailureReason = SyncFailureReason.MERCHANT_OWNERSHIP_BLOCKED
+                            lastFailureMessage = ackResult.reason
                         }
                     }
 
@@ -486,7 +640,9 @@ class LedgerRepositoryImpl(
                             relatedTransactionId = relatedTransactionId,
                             newStatus = transition.newStatus.name,
                             retryCount = transition.newRetryCount,
-                            lastAttemptEpochMs = now
+                            lastAttemptEpochMs = now,
+                            lastError = persistedError,
+                            serverReceiptId = persistedReceiptId
                         )
                     }
 
@@ -501,8 +657,16 @@ class LedgerRepositoryImpl(
                         lastFailureMessage
                             ?: "Cloud sync backend is not configured. $remainingCount record(s) remain safely saved locally."
                     }
+                    ownershipBlocked -> {
+                        lastFailureMessage
+                            ?: "Cloud sync is blocked pending merchant ownership verification. Local ledger records remain safe."
+                    }
                     isOffline -> {
                         "Device is offline. $remainingCount record(s) remain safely queued locally."
+                    }
+                    conflictCount > 0 -> {
+                        val detail = lastFailureMessage?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                        "Confirmed $acknowledgedCount record(s); $conflictCount conflict(s) quarantined without altering local ledger data$detail."
                     }
                     failedRetryableCount > 0 -> {
                         val detail = lastFailureMessage?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
@@ -523,7 +687,9 @@ class LedgerRepositoryImpl(
                         failedRetryableCount = failedRetryableCount,
                         remainingPendingCount = remainingCount,
                         lastFailureReason = lastFailureReason,
-                        message = summaryMessage
+                        message = summaryMessage,
+                        conflictCount = conflictCount,
+                        ownershipBlocked = ownershipBlocked
                     )
                 )
             }
@@ -538,7 +704,12 @@ class LedgerRepositoryImpl(
         val summaryResult = syncPendingQueue()
         return summaryResult.fold(
             onSuccess = { summary ->
-                if (summary.backendConfigured && !summary.isOffline && summary.failedRetryableCount == 0) {
+                if (summary.backendConfigured &&
+                    !summary.isOffline &&
+                    !summary.ownershipBlocked &&
+                    summary.failedRetryableCount == 0 &&
+                    summary.conflictCount == 0
+                ) {
                     Result.success(summary.acknowledgedCount)
                 } else {
                     Result.failure(IllegalStateException(summary.message))
@@ -550,80 +721,7 @@ class LedgerRepositoryImpl(
 
     private fun extractRelatedTransactionId(entityType: String, payloadJson: String): String? {
         if (entityType != "TRANSACTION_CORRECTION") return null
-        return extractJsonStringField(payloadJson, "correctsTransactionId")
-    }
-
-    private fun encodeJsonObject(vararg fields: Pair<String, Any?>): String {
-        val sb = StringBuilder()
-        sb.append('{')
-        fields.forEachIndexed { index, (key, value) ->
-            if (index > 0) sb.append(',')
-            sb.append('"').append(escapeJsonString(key)).append("\":")
-            when (value) {
-                null -> sb.append("null")
-                is Number, is Boolean -> sb.append(value.toString())
-                else -> sb.append('"').append(escapeJsonString(value.toString())).append('"')
-            }
-        }
-        sb.append('}')
-        return sb.toString()
-    }
-
-    private fun escapeJsonString(raw: String): String {
-        val sb = StringBuilder(raw.length)
-        for (ch in raw) {
-            when (ch) {
-                '\\' -> sb.append("\\\\")
-                '"' -> sb.append("\\\"")
-                '\b' -> sb.append("\\b")
-                '\u000C' -> sb.append("\\f")
-                '\n' -> sb.append("\\n")
-                '\r' -> sb.append("\\r")
-                '\t' -> sb.append("\\t")
-                else -> {
-                    if (ch.code < 0x20) {
-                        sb.append("\\u").append(ch.code.toString(16).padStart(4, '0'))
-                    } else {
-                        sb.append(ch)
-                    }
-                }
-            }
-        }
-        return sb.toString()
-    }
-
-    private fun extractJsonStringField(json: String, fieldName: String): String? {
-        val keyToken = "\"${escapeJsonString(fieldName)}\""
-        val keyIndex = json.indexOf(keyToken)
-        if (keyIndex < 0) return null
-        val colonIndex = json.indexOf(':', startIndex = keyIndex + keyToken.length)
-        if (colonIndex < 0) return null
-        var i = colonIndex + 1
-        while (i < json.length && json[i].isWhitespace()) i++
-        if (i >= json.length || json[i] != '"') return null
-        i++ // skip opening quote
-        val sb = StringBuilder()
-        while (i < json.length) {
-            val ch = json[i]
-            if (ch == '\\' && i + 1 < json.length) {
-                when (val escaped = json[i + 1]) {
-                    '"', '\\', '/' -> sb.append(escaped)
-                    'b' -> sb.append('\b')
-                    'f' -> sb.append('\u000C')
-                    'n' -> sb.append('\n')
-                    'r' -> sb.append('\r')
-                    't' -> sb.append('\t')
-                    else -> sb.append(escaped)
-                }
-                i += 2
-            } else if (ch == '"') {
-                return sb.toString().takeIf { it.isNotBlank() }
-            } else {
-                sb.append(ch)
-                i++
-            }
-        }
-        return null
+        return OutboxPayloadCodec.extractOriginalTransactionIdOrNull(payloadJson)
     }
 
     override suspend fun seedDevelopmentDemoData(isDebugBuild: Boolean): Result<Int> {

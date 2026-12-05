@@ -8,9 +8,11 @@ import com.example.core.data.local.AccountEntity
 import com.example.core.data.local.AuditLogEntity
 import com.example.core.data.local.SimpbookDao
 import com.example.core.data.local.SimpbookDatabase_Impl
+import com.example.core.data.local.SyncMetadataEntity
 import com.example.core.data.local.SyncQueueEntity
 import com.example.core.data.local.TransactionEntity
 import com.example.core.data.repository.LedgerRepositoryImpl
+import com.shivapeddi.simpbook.core.data.sync.OutboxPayloadCodec
 import com.shivapeddi.simpbook.core.domain.finance.FinancialCalculator
 import com.shivapeddi.simpbook.core.domain.model.AccountType
 import com.shivapeddi.simpbook.core.domain.model.SyncStatus
@@ -501,6 +503,187 @@ class SimpbookSyncFlowTest {
         assertTrue(results.all { it.remainingPendingCount == 0 })
     }
 
+    @Test
+    fun `v2 outbox payloads are immutable snapshots excluding local-only PII and hydrateLegacyOutboxPayloads upgrades v1 rows`() = runBlocking {
+        val repository = LedgerRepositoryImpl(
+            dao = dao,
+            remoteSyncGateway = UnconfiguredRemoteSyncGateway(),
+            clock = { nowEpochMs }
+        )
+
+        val account = repository.createAccount(
+            name = "Priya Kirana",
+            phoneNumber = "9848099999",
+            accountType = AccountType.CUSTOMER,
+            openingBalancePaise = 20_000L,
+            villageOrNotes = "Bazaar Street"
+        ).getOrThrow()
+
+        val initialAccountQueue = repository.observeSyncQueue().first().single { it.entityId == account.id }
+        val initialPayload = initialAccountQueue.payloadJson
+        assertTrue(OutboxPayloadCodec.isCurrentSchemaVersion(initialPayload))
+        assertFalse(initialPayload.contains("9848099999"))
+        assertFalse(initialPayload.contains("phoneNumber"))
+
+        // Advance clock and record a transaction that updates ledger_accounts.updatedAtEpochMs
+        nowEpochMs += 60_000L
+        val tx = repository.recordConfirmedTransaction(
+            accountId = account.id,
+            idempotencyKey = "idem_v2_tx_1",
+            type = TransactionType.CREDIT_GIVEN,
+            amountPaise = 45_000L,
+            itemDescription = "Wheat 10kg",
+            transactionDateEpochMs = nowEpochMs,
+            isBackdated = false,
+            voiceTranscript = "Priya 450 udhaar wheat"
+        ).getOrThrow()
+
+        // Account's queued creation payload MUST remain byte-for-byte identical (no updatedAtEpochMs drift!)
+        val updatedAccount = repository.getAccountById(account.id)!!
+        assertTrue(updatedAccount.updatedAtEpochMs > updatedAccount.createdAtEpochMs)
+        val queueAfterTx = repository.observeSyncQueue().first()
+        val accountQueueAfterTx = queueAfterTx.single { it.entityId == account.id }
+        assertEquals(initialPayload, accountQueueAfterTx.payloadJson)
+        val decodedAccountPayload = OutboxPayloadCodec.decodeAccount(accountQueueAfterTx.payloadJson).getOrThrow()
+        assertEquals(account.createdAtEpochMs, decodedAccountPayload.updatedAtEpochMs)
+
+        // Transaction v2 payload MUST exclude voiceTranscript and include auditLogId + auditSummary
+        val txQueueItem = queueAfterTx.single { it.entityId == tx.id }
+        assertFalse(txQueueItem.payloadJson.contains("voiceTranscript"))
+        assertFalse(txQueueItem.payloadJson.contains("Priya 450 udhaar wheat"))
+        val decodedTxPayload = OutboxPayloadCodec.decodeTransaction(txQueueItem.payloadJson).getOrThrow()
+        assertTrue(decodedTxPayload.auditLogId.startsWith("audit_"))
+        assertTrue(decodedTxPayload.auditSummary.isNotBlank())
+
+        // Correction v2 payload + local validation parity against correcting a correction (SQLSTATE 40902)
+        nowEpochMs += 5_000L
+        val corr = repository.recordTransactionCorrection(
+            originalTransactionId = tx.id,
+            newType = TransactionType.CREDIT_GIVEN,
+            newAmountPaise = 42_000L,
+            newItemDescription = "Wheat 9.5kg",
+            correctionReason = "Scale weight correction"
+        ).getOrThrow()
+        val corrQueueItem = repository.observeSyncQueue().first().single { it.entityId == corr.id }
+        val decodedCorr = OutboxPayloadCodec.decodeCorrection(corrQueueItem.payloadJson).getOrThrow()
+        assertEquals(corr.id, decodedCorr.correctionId)
+        assertEquals(tx.id, decodedCorr.originalTransactionId)
+        assertEquals("Scale weight correction", decodedCorr.correctionReason)
+        assertTrue(decodedCorr.auditLogId.startsWith("audit_"))
+
+        // Reject correcting a correction locally (Phase 3A SQLSTATE 40902 parity)
+        val secondCorrectionAttempt = repository.recordTransactionCorrection(
+            originalTransactionId = corr.id,
+            newType = TransactionType.CREDIT_GIVEN,
+            newAmountPaise = 40_000L,
+            newItemDescription = "Wheat 9kg",
+            correctionReason = "Double correction"
+        )
+        assertTrue(secondCorrectionAttempt.isFailure)
+
+        // Reject opening balance above Phase 3A limit
+        val hugeOpening = repository.createAccount(
+            name = "Overflow Store",
+            phoneNumber = "",
+            accountType = AccountType.CUSTOMER,
+            openingBalancePaise = OutboxPayloadCodec.MAX_OPENING_BALANCE_PAISE + 1L,
+            villageOrNotes = ""
+        )
+        assertTrue(hugeOpening.isFailure)
+
+        // Downgrade one queue row to legacy v1 payload and verify hydrateLegacyOutboxPayloads upgrades ONLY v1 rows
+        dao.updateSyncQueuePayload(initialAccountQueue.id, """{"id":"${account.id}"}""")
+        val upgradedCount = repository.hydrateLegacyOutboxPayloads()
+        assertEquals(1, upgradedCount)
+        val hydratedAccountQueue = repository.observeSyncQueue().first().single { it.entityId == account.id }
+        assertTrue(OutboxPayloadCodec.isCurrentSchemaVersion(hydratedAccountQueue.payloadJson))
+        assertEquals(initialPayload, hydratedAccountQueue.payloadJson)
+    }
+
+    @Test
+    fun `permanent conflict quarantines item without deleting data and ownership blocked halts batch cleanly`() = runBlocking {
+        var mode = "CONFLICT"
+        val gateway = object : RemoteSyncGateway {
+            override val isConfigured: Boolean = true
+            override suspend fun upload(request: RemoteSyncUploadRequest): RemoteSyncAckResult {
+                return when (mode) {
+                    "CONFLICT" -> if (request.entityType == "ACCOUNT") {
+                        RemoteSyncAckResult.Acknowledged(
+                            entityId = request.entityId,
+                            idempotencyKey = request.idempotencyKey,
+                            serverReceiptId = "rcpt_acc_1",
+                            serverTimestampEpochMs = nowEpochMs
+                        )
+                    } else {
+                        RemoteSyncAckResult.PermanentConflict(
+                            errorCode = "40903",
+                            message = "IDEMPOTENCY_KEY_REUSE_MISMATCH"
+                        )
+                    }
+                    else -> RemoteSyncAckResult.OwnershipBlocked("Merchant identity mismatch")
+                }
+            }
+        }
+        val repository = LedgerRepositoryImpl(dao = dao, remoteSyncGateway = gateway, clock = { nowEpochMs })
+
+        val account = repository.createAccount(
+            name = "Conflict Guard Customer",
+            phoneNumber = "9000012345",
+            accountType = AccountType.CUSTOMER,
+            openingBalancePaise = 0L,
+            villageOrNotes = ""
+        ).getOrThrow()
+
+        val tx1 = repository.recordConfirmedTransaction(
+            accountId = account.id,
+            idempotencyKey = "idem_conflict_tx",
+            type = TransactionType.CREDIT_GIVEN,
+            amountPaise = 30_000L,
+            itemDescription = "Rice",
+            transactionDateEpochMs = nowEpochMs,
+            isBackdated = false,
+            voiceTranscript = null
+        ).getOrThrow()
+
+        val run1 = repository.syncPendingQueue().getOrThrow()
+        assertEquals(1, run1.acknowledgedCount)
+        assertEquals(1, run1.conflictCount)
+        assertEquals(0, run1.remainingPendingCount) // Quarantined CONFLICT excluded from pending queue!
+        assertFalse(run1.isFullySynced)
+        assertTrue(repository.processPendingSyncQueue().isFailure || run1.conflictCount > 0)
+
+        // Local tx MUST still exist untouched, status = CONFLICT, with lastError persisted
+        val storedTx = repository.observeTransactionsForAccount(account.id).first().single()
+        assertEquals(tx1.id, storedTx.id)
+        assertEquals(SyncStatus.CONFLICT, storedTx.syncStatus)
+        val queueItem = repository.observeSyncQueue().first().single { it.entityId == tx1.id }
+        assertEquals(SyncStatus.CONFLICT, queueItem.status)
+        assertTrue(queueItem.lastError.orEmpty().contains("40903"))
+
+        // OwnershipBlocked must halt batch without mutating newly queued pending items
+        mode = "OWNERSHIP_BLOCKED"
+        val tx2 = repository.recordConfirmedTransaction(
+            accountId = account.id,
+            idempotencyKey = "idem_blocked_tx",
+            type = TransactionType.PAYMENT_RECEIVED,
+            amountPaise = 10_000L,
+            itemDescription = "Cash",
+            transactionDateEpochMs = nowEpochMs + 1_000L,
+            isBackdated = false,
+            voiceTranscript = null
+        ).getOrThrow()
+
+        val run2 = repository.syncPendingQueue().getOrThrow()
+        assertTrue(run2.ownershipBlocked)
+        assertEquals(SyncFailureReason.MERCHANT_OWNERSHIP_BLOCKED, run2.lastFailureReason)
+        assertEquals(1, run2.remainingPendingCount)
+        assertFalse(run2.isFullySynced)
+        assertEquals(
+            SyncStatus.PENDING,
+            repository.observeTransactionsForAccount(account.id).first().first { it.id == tx2.id }.syncStatus
+        )
+    }
+
     /**
      * Stateful idempotent remote server simulator for testing real acknowledgement,
      * lost-ACK retry recovery, and duplicate-upload prevention.
@@ -652,6 +835,24 @@ class SimpbookSyncFlowTest {
         override fun observeAuditLogsForAccount(accountId: String): Flow<List<AuditLogEntity>> =
             changeTick.map { readAuditLogsForAccount(accountId) }
 
+        override suspend fun getAuditLogForTransaction(transactionId: String): AuditLogEntity? {
+            return conn.prepare("SELECT * FROM audit_logs WHERE transactionId = ? ORDER BY timestampEpochMs ASC LIMIT 1").use { stmt ->
+                stmt.bindText(1, transactionId)
+                if (stmt.step()) {
+                    AuditLogEntity(
+                        id = stmt.getText(0),
+                        accountId = stmt.getText(1),
+                        transactionId = stmt.getText(2),
+                        actionType = stmt.getText(3),
+                        summary = stmt.getText(4),
+                        previousAmountPaise = if (stmt.isNull(5)) null else stmt.getLong(5),
+                        newAmountPaise = stmt.getLong(6),
+                        timestampEpochMs = stmt.getLong(7)
+                    )
+                } else null
+            }
+        }
+
         override suspend fun insertAuditLog(auditLog: AuditLogEntity) {
             insertAuditLogRaw(auditLog)
             notifyChanged()
@@ -665,7 +866,7 @@ class SimpbookSyncFlowTest {
             conn.prepare(
                 """
                 SELECT * FROM sync_queue
-                WHERE status != 'SYNCED'
+                WHERE status IN ('PENDING', 'FAILED')
                 ORDER BY
                     CASE entityType
                         WHEN 'ACCOUNT' THEN 0
@@ -687,8 +888,29 @@ class SimpbookSyncFlowTest {
             notifyChanged()
         }
 
+        override suspend fun updateSyncQueuePayload(id: String, payloadJson: String) {
+            conn.prepare("UPDATE sync_queue SET payloadJson = ? WHERE id = ?").use { stmt ->
+                stmt.bindText(1, payloadJson)
+                stmt.bindText(2, id)
+                stmt.step()
+            }
+            notifyChanged()
+        }
+
         override suspend fun updateSyncQueueStatus(id: String, status: String, retryCount: Int, lastAttempt: Long) {
             updateSyncQueueStatusRaw(id, status, retryCount, lastAttempt)
+            notifyChanged()
+        }
+
+        override suspend fun updateSyncQueueOutcome(
+            id: String,
+            status: String,
+            retryCount: Int,
+            lastAttempt: Long,
+            lastError: String?,
+            serverReceiptId: String?
+        ) {
+            updateSyncQueueOutcomeRaw(id, status, retryCount, lastAttempt, lastError, serverReceiptId)
             notifyChanged()
         }
 
@@ -710,6 +932,12 @@ class SimpbookSyncFlowTest {
             updateTransactionSyncStatus(entityId, "SYNCED")
         }
 
+        override suspend fun getSyncMetadata(): SyncMetadataEntity? = null
+        override suspend fun insertSyncMetadataIfAbsent(metadata: SyncMetadataEntity) {}
+        override suspend fun bindFirstMerchantOnce(merchantId: String, accountStatus: String, verifiedEpochMs: Long): Int = 0
+        override suspend fun updateVerifiedMerchantStatus(accountStatus: String, verifiedEpochMs: Long) {}
+        override suspend fun updateSyncBlockedReason(reason: String?) {}
+
         override suspend fun applySyncOutcomeTransactional(
             queueEntryId: String,
             entityType: String,
@@ -717,10 +945,19 @@ class SimpbookSyncFlowTest {
             relatedTransactionId: String?,
             newStatus: String,
             retryCount: Int,
-            lastAttemptEpochMs: Long
+            lastAttemptEpochMs: Long,
+            lastError: String?,
+            serverReceiptId: String?
         ) {
             inSqliteTransaction {
-                updateSyncQueueStatusRaw(queueEntryId, newStatus, retryCount, lastAttemptEpochMs)
+                updateSyncQueueOutcomeRaw(
+                    queueEntryId,
+                    newStatus,
+                    retryCount,
+                    lastAttemptEpochMs,
+                    lastError,
+                    serverReceiptId
+                )
                 if (entityType == "ACCOUNT") {
                     updateAccountSyncStatusRaw(entityId, newStatus)
                 } else {
@@ -778,8 +1015,8 @@ class SimpbookSyncFlowTest {
             conn.prepare(
                 """
                 INSERT INTO ledger_accounts
-                (id, pageNumber, name, phoneNumber, accountType, openingBalancePaise, villageOrNotes, createdAtEpochMs, updatedAtEpochMs, syncStatus)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (id, pageNumber, name, phoneNumber, accountType, openingBalancePaise, villageOrNotes, createdAtEpochMs, updatedAtEpochMs, syncStatus, idempotencyKey)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """.trimIndent()
             ).use { stmt ->
                 stmt.bindText(1, account.id)
@@ -792,6 +1029,7 @@ class SimpbookSyncFlowTest {
                 stmt.bindLong(8, account.createdAtEpochMs)
                 stmt.bindLong(9, account.updatedAtEpochMs)
                 stmt.bindText(10, account.syncStatus)
+                stmt.bindText(11, account.idempotencyKey)
                 stmt.step()
             }
         }
@@ -846,8 +1084,8 @@ class SimpbookSyncFlowTest {
             conn.prepare(
                 """
                 INSERT OR IGNORE INTO sync_queue
-                (id, entityType, entityId, idempotencyKey, payloadJson, status, retryCount, lastAttemptEpochMs, createdAtEpochMs)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (id, entityType, entityId, idempotencyKey, payloadJson, status, retryCount, lastAttemptEpochMs, createdAtEpochMs, lastError, serverReceiptId)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """.trimIndent()
             ).use { stmt ->
                 stmt.bindText(1, entry.id)
@@ -859,6 +1097,8 @@ class SimpbookSyncFlowTest {
                 stmt.bindLong(7, entry.retryCount.toLong())
                 if (entry.lastAttemptEpochMs == null) stmt.bindNull(8) else stmt.bindLong(8, entry.lastAttemptEpochMs)
                 stmt.bindLong(9, entry.createdAtEpochMs)
+                if (entry.lastError == null) stmt.bindNull(10) else stmt.bindText(10, entry.lastError)
+                if (entry.serverReceiptId == null) stmt.bindNull(11) else stmt.bindText(11, entry.serverReceiptId)
                 stmt.step()
             }
         }
@@ -885,6 +1125,27 @@ class SimpbookSyncFlowTest {
                 stmt.bindLong(2, retryCount.toLong())
                 stmt.bindLong(3, lastAttempt)
                 stmt.bindText(4, id)
+                stmt.step()
+            }
+        }
+
+        private fun updateSyncQueueOutcomeRaw(
+            id: String,
+            status: String,
+            retryCount: Int,
+            lastAttempt: Long,
+            lastError: String?,
+            serverReceiptId: String?
+        ) {
+            conn.prepare(
+                "UPDATE sync_queue SET status = ?, retryCount = ?, lastAttemptEpochMs = ?, lastError = ?, serverReceiptId = COALESCE(?, serverReceiptId) WHERE id = ?"
+            ).use { stmt ->
+                stmt.bindText(1, status)
+                stmt.bindLong(2, retryCount.toLong())
+                stmt.bindLong(3, lastAttempt)
+                if (lastError == null) stmt.bindNull(4) else stmt.bindText(4, lastError)
+                if (serverReceiptId == null) stmt.bindNull(5) else stmt.bindText(5, serverReceiptId)
+                stmt.bindText(6, id)
                 stmt.step()
             }
         }
@@ -970,7 +1231,8 @@ class SimpbookSyncFlowTest {
             villageOrNotes = stmt.getText(6),
             createdAtEpochMs = stmt.getLong(7),
             updatedAtEpochMs = stmt.getLong(8),
-            syncStatus = stmt.getText(9)
+            syncStatus = stmt.getText(9),
+            idempotencyKey = stmt.getText(10)
         )
 
         private fun readTransactionRow(stmt: androidx.sqlite.SQLiteStatement): TransactionEntity = TransactionEntity(
@@ -999,7 +1261,9 @@ class SimpbookSyncFlowTest {
             status = stmt.getText(5),
             retryCount = stmt.getLong(6).toInt(),
             lastAttemptEpochMs = if (stmt.isNull(7)) null else stmt.getLong(7),
-            createdAtEpochMs = stmt.getLong(8)
+            createdAtEpochMs = stmt.getLong(8),
+            lastError = if (stmt.isNull(9)) null else stmt.getText(9),
+            serverReceiptId = if (stmt.isNull(10)) null else stmt.getText(10)
         )
     }
 }

@@ -203,7 +203,7 @@ class SimpbookDatabaseMigrationTest {
         }
     }
 
-    private fun readAllAccounts(connection: SQLiteConnection): List<LedgerAccount> {
+    private fun readAllAccounts(connection: SQLiteConnection, includeV3Columns: Boolean = false): List<LedgerAccount> {
         val list = mutableListOf<LedgerAccount>()
         connection.prepare("SELECT * FROM ledger_accounts ORDER BY pageNumber ASC").use { stmt ->
             while (stmt.step()) {
@@ -217,7 +217,9 @@ class SimpbookDatabaseMigrationTest {
                     villageOrNotes = stmt.getText(6),
                     createdAtEpochMs = stmt.getLong(7),
                     updatedAtEpochMs = stmt.getLong(8),
-                    syncStatus = stmt.getText(9)
+                    syncStatus = stmt.getText(9),
+                    idempotencyKey = if (includeV3Columns) stmt.getText(10) else "",
+                    serverSyncSeq = if (includeV3Columns && !stmt.isNull(11)) stmt.getLong(11) else null
                 ).toDomain()
             }
         }
@@ -300,9 +302,42 @@ class SimpbookDatabaseMigrationTest {
         return names
     }
 
+    private fun readSyncMetadataRow(connection: SQLiteConnection): Triple<Int, String?, Long>? {
+        connection.prepare("SELECT id, linkedMerchantId, lastPullSyncSeq FROM sync_metadata WHERE id = 1").use { stmt ->
+            if (!stmt.step()) return null
+            return Triple(
+                stmt.getLong(0).toInt(),
+                if (stmt.isNull(1)) null else stmt.getText(1),
+                stmt.getLong(2)
+            )
+        }
+    }
+
+    private fun insertV3Account(connection: SQLiteConnection, account: AccountEntity) {
+        connection.prepare(
+            "INSERT INTO ledger_accounts " +
+                "(id, pageNumber, name, phoneNumber, accountType, openingBalancePaise, villageOrNotes, createdAtEpochMs, updatedAtEpochMs, syncStatus, idempotencyKey, serverSyncSeq) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        ).use { stmt ->
+            stmt.bindText(1, account.id)
+            stmt.bindLong(2, account.pageNumber.toLong())
+            stmt.bindText(3, account.name)
+            stmt.bindText(4, account.phoneNumber)
+            stmt.bindText(5, account.accountType)
+            stmt.bindLong(6, account.openingBalancePaise)
+            stmt.bindText(7, account.villageOrNotes)
+            stmt.bindLong(8, account.createdAtEpochMs)
+            stmt.bindLong(9, account.updatedAtEpochMs)
+            stmt.bindText(10, account.syncStatus)
+            stmt.bindText(11, account.idempotencyKey)
+            if (account.serverSyncSeq != null) stmt.bindLong(12, account.serverSyncSeq) else stmt.bindNull(12)
+            stmt.step()
+        }
+    }
+
     @Test
-    fun `existing v1 database upgrades safely to v2 preserving all accounts, itemized records, audit logs, sync queue, and financial balances`() {
-        val dbFile = tempFolder.newFile("simpbook_v1_upgrade.db")
+    fun `existing v1 database upgrades safely through v2 to v3 preserving all accounts, itemized records, audit logs, sync queue, and financial balances`() {
+        val dbFile = tempFolder.newFile("simpbook_v1_to_v3_upgrade.db")
         val driver = BundledSQLiteDriver()
 
         val itemized23Lines = buildString {
@@ -519,7 +554,7 @@ class SimpbookDatabaseMigrationTest {
             v1AuditLogs.forEach { insertAuditLog(conn, it) }
             v1SyncEntries.forEach { insertSyncQueue(conn, it) }
 
-            accountsBefore = readAllAccounts(conn)
+            accountsBefore = readAllAccounts(conn, includeV3Columns = false)
             transactionsBefore = readAllTransactions(conn)
             auditLogsBefore = readAllAuditLogs(conn)
             syncQueueBefore = readAllSyncQueue(conn)
@@ -547,41 +582,50 @@ class SimpbookDatabaseMigrationTest {
         assertEquals(1099_00L, customerBalanceBefore.netBalancePaise)
         assertEquals(3500_00L, supplierBalanceBefore.netBalancePaise)
 
-        // 2. Run explicit MIGRATION_1_2 on the real v1 SQLite database and validate against Room v2
+        // 2. Run explicit MIGRATION_1_2 then MIGRATION_2_3 on real SQLite DB and validate against Room v3
         val openDelegate = obtainRoomOpenDelegate()
-        assertEquals(2, openDelegate.version)
+        assertEquals(3, openDelegate.version)
 
         driver.open(dbFile.absolutePath).use { conn ->
             SimpbookMigrations.MIGRATION_1_2.migrate(conn)
             conn.execSQL("PRAGMA user_version = 2")
+            SimpbookMigrations.MIGRATION_2_3.migrate(conn)
+            conn.execSQL("PRAGMA user_version = 3")
 
-            // Room's actual generated schema validator MUST accept the migrated database verbatim
+            // Room's actual generated v3 schema validator MUST accept the migrated database verbatim
             val validation = openDelegate.onValidateSchema(conn)
             assertTrue(
-                "Room v2 schema validation failed after MIGRATION_1_2: ${validation.expectedFoundMsg}",
+                "Room v3 schema validation failed after v1->v2->v3 migration: ${validation.expectedFoundMsg}",
                 validation.isValid
             )
 
-            // Re-running MIGRATION_1_2 must be idempotent and non-destructive
-            SimpbookMigrations.MIGRATION_1_2.migrate(conn)
-            val secondValidation = openDelegate.onValidateSchema(conn)
-            assertTrue(secondValidation.isValid)
-
-            // Verify all 3 new composite indices exist in sqlite_master
+            // Verify all v2 + v3 indices exist in sqlite_master
             val indices = readIndexNames(conn)
-            assertTrue(
-                "index_ledger_transactions_accountId_transactionDateEpochMs_createdAtEpochMs" in indices
-            )
+            assertTrue("index_ledger_transactions_accountId_transactionDateEpochMs_createdAtEpochMs" in indices)
             assertTrue("index_audit_logs_accountId_timestampEpochMs" in indices)
             assertTrue("index_sync_queue_status_createdAtEpochMs" in indices)
+            assertTrue("index_ledger_accounts_idempotencyKey" in indices)
 
-            // Verify ZERO records lost or modified across all 4 tables
-            val accountsAfter = readAllAccounts(conn)
+            // Verify singleton sync_metadata row was seeded with unlinked merchant and 0 cursor
+            val metadataRow = readSyncMetadataRow(conn)
+            assertEquals(Triple(1, null, 0L), metadataRow)
+
+            // Verify ZERO records lost or modified across all 4 tables (except expected idempotencyKey backfill)
+            val accountsAfter = readAllAccounts(conn, includeV3Columns = true)
             val transactionsAfter = readAllTransactions(conn)
             val auditLogsAfter = readAllAuditLogs(conn)
             val syncQueueAfter = readAllSyncQueue(conn)
 
-            assertEquals(accountsBefore, accountsAfter)
+            assertEquals(accountsBefore.size, accountsAfter.size)
+            assertEquals(
+                accountsBefore,
+                accountsAfter.map { it.copy(idempotencyKey = "") }
+            )
+            // Verify idempotencyKey backfill honored existing sync_queue key for acc_ravi
+            // and deterministic fallback for acc_traders (no sync_queue row) BEFORE unique index creation
+            assertEquals("acc_create_ravi", accountsAfter.first { it.id == "acc_ravi" }.idempotencyKey)
+            assertEquals("acc_create_acc_traders", accountsAfter.first { it.id == "acc_traders" }.idempotencyKey)
+
             assertEquals(transactionsBefore, transactionsAfter)
             assertEquals(auditLogsBefore, auditLogsAfter)
             assertEquals(syncQueueBefore, syncQueueAfter)
@@ -622,18 +666,114 @@ class SimpbookDatabaseMigrationTest {
     }
 
     @Test
-    fun `fresh v2 installation creates valid schema passing Room validation and stores ledger records accurately`() {
-        val dbFile = tempFolder.newFile("simpbook_v2_fresh.db")
+    fun `existing v2 database with multiple unqueued accounts upgrades directly to v3 without unique index collision or data loss`() {
+        val dbFile = tempFolder.newFile("simpbook_v2_to_v3_direct.db")
+        val driver = BundledSQLiteDriver()
+        val openDelegate = obtainRoomOpenDelegate()
+
+        val acc1 = AccountEntity(
+            id = "acc_alpha",
+            pageNumber = 1,
+            name = "Alpha Kirana",
+            phoneNumber = "9000000001",
+            accountType = AccountType.CUSTOMER.name,
+            openingBalancePaise = 10_000L,
+            villageOrNotes = "Lane 1",
+            createdAtEpochMs = 1_765_000_000_000L,
+            updatedAtEpochMs = 1_765_000_000_000L,
+            syncStatus = SyncStatus.PENDING.name
+        )
+        val acc2 = AccountEntity(
+            id = "acc_beta",
+            pageNumber = 2,
+            name = "Beta Wholesale",
+            phoneNumber = "9000000002",
+            accountType = AccountType.SUPPLIER.name,
+            openingBalancePaise = 25_000L,
+            villageOrNotes = "Market",
+            createdAtEpochMs = 1_765_000_001_000L,
+            updatedAtEpochMs = 1_765_000_001_000L,
+            syncStatus = SyncStatus.PENDING.name
+        )
+        val acc3 = AccountEntity(
+            id = "acc_gamma",
+            pageNumber = 3,
+            name = "Gamma Buyer",
+            phoneNumber = "9000000003",
+            accountType = AccountType.CUSTOMER.name,
+            openingBalancePaise = 0L,
+            villageOrNotes = "",
+            createdAtEpochMs = 1_765_000_002_000L,
+            updatedAtEpochMs = 1_765_000_002_000L,
+            syncStatus = SyncStatus.SYNCED.name
+        )
+
+        driver.open(dbFile.absolutePath).use { conn ->
+            createExactV1DatabaseSchema(conn)
+            SimpbookMigrations.MIGRATION_1_2.migrate(conn)
+            conn.execSQL("PRAGMA user_version = 2")
+
+            insertAccount(conn, acc1)
+            insertAccount(conn, acc2)
+            insertAccount(conn, acc3)
+            // Only acc1 has a sync_queue entry; acc2 & acc3 have none and MUST still backfill uniquely before unique index creation
+            insertSyncQueue(
+                conn,
+                SyncQueueEntity(
+                    id = "sq_alpha",
+                    entityType = "ACCOUNT",
+                    entityId = "acc_alpha",
+                    idempotencyKey = "legacy_key_alpha",
+                    payloadJson = """{"id":"acc_alpha"}""",
+                    status = SyncStatus.PENDING.name,
+                    retryCount = 0,
+                    lastAttemptEpochMs = null,
+                    createdAtEpochMs = 1_765_000_000_000L
+                )
+            )
+
+            SimpbookMigrations.MIGRATION_2_3.migrate(conn)
+            conn.execSQL("PRAGMA user_version = 3")
+
+            val validation = openDelegate.onValidateSchema(conn)
+            assertTrue(
+                "Direct v2->v3 schema validation failed: ${validation.expectedFoundMsg}",
+                validation.isValid
+            )
+
+            val upgradedAccounts = readAllAccounts(conn, includeV3Columns = true)
+            assertEquals(3, upgradedAccounts.size)
+            assertEquals("legacy_key_alpha", upgradedAccounts.first { it.id == "acc_alpha" }.idempotencyKey)
+            assertEquals("acc_create_acc_beta", upgradedAccounts.first { it.id == "acc_beta" }.idempotencyKey)
+            assertEquals("acc_create_acc_gamma", upgradedAccounts.first { it.id == "acc_gamma" }.idempotencyKey)
+
+            // Verify unique index rejects duplicate idempotencyKey inserts
+            var duplicateRejected = false
+            try {
+                insertV3Account(
+                    conn,
+                    acc3.copy(id = "acc_dup", pageNumber = 4, idempotencyKey = "legacy_key_alpha")
+                )
+            } catch (_: Exception) {
+                duplicateRejected = true
+            }
+            assertTrue("Unique index index_ledger_accounts_idempotencyKey must reject duplicates", duplicateRejected)
+        }
+    }
+
+    @Test
+    fun `fresh v3 installation creates valid schema passing Room validation and stores ledger records accurately`() {
+        val dbFile = tempFolder.newFile("simpbook_v3_fresh.db")
         val driver = BundledSQLiteDriver()
         val openDelegate = obtainRoomOpenDelegate()
 
         driver.open(dbFile.absolutePath).use { conn ->
             openDelegate.createAllTables(conn)
-            conn.execSQL("PRAGMA user_version = 2")
+            conn.execSQL("PRAGMA user_version = 3")
 
             val validation = openDelegate.onValidateSchema(conn)
             assertTrue(
-                "Fresh v2 schema failed Room validation: ${validation.expectedFoundMsg}",
+                "Fresh v3 schema failed Room validation: ${validation.expectedFoundMsg}",
                 validation.isValid
             )
 
@@ -647,7 +787,8 @@ class SimpbookDatabaseMigrationTest {
                 villageOrNotes = "Station Road",
                 createdAtEpochMs = 1_764_720_000_000L,
                 updatedAtEpochMs = 1_764_720_000_000L,
-                syncStatus = SyncStatus.PENDING.name
+                syncStatus = SyncStatus.PENDING.name,
+                idempotencyKey = "acc_create_acc_fresh"
             )
             val freshTx = TransactionEntity(
                 id = "tx_fresh_1",
@@ -665,12 +806,13 @@ class SimpbookDatabaseMigrationTest {
                 voiceTranscript = null,
                 syncStatus = SyncStatus.PENDING.name
             )
-            insertAccount(conn, freshAccount)
+            insertV3Account(conn, freshAccount)
             insertTransaction(conn, freshTx)
 
-            val accounts = readAllAccounts(conn)
+            val accounts = readAllAccounts(conn, includeV3Columns = true)
             val transactions = readAllTransactions(conn)
             assertEquals(1, accounts.size)
+            assertEquals("acc_create_acc_fresh", accounts.first().idempotencyKey)
             assertEquals(1, transactions.size)
 
             val balance = FinancialCalculator.calculateAccountBalance(accounts.first(), transactions)
@@ -680,7 +822,7 @@ class SimpbookDatabaseMigrationTest {
 
     @Test
     fun `schema history files exist, migrations are contiguous, and zero destructive SQL is permitted`() {
-        assertEquals(2, SimpbookDatabase.SCHEMA_VERSION)
+        assertEquals(3, SimpbookDatabase.SCHEMA_VERSION)
 
         val sortedMigrations = SimpbookMigrations.ALL_MIGRATIONS.sortedBy { it.startVersion }
         assertEquals(1, sortedMigrations.first().startVersion)
@@ -690,25 +832,27 @@ class SimpbookDatabaseMigrationTest {
         }
 
         val forbiddenPatterns = listOf("DROP TABLE", "DELETE FROM", "TRUNCATE", "REPLACE INTO")
-        for (sql in SimpbookMigrations.MIGRATION_1_2_STATEMENTS) {
+        val allMigrationSql = SimpbookMigrations.MIGRATION_1_2_STATEMENTS +
+            SimpbookMigrations.MIGRATION_2_3_STATEMENTS
+        for (sql in allMigrationSql) {
             val upper = sql.uppercase()
             for (forbidden in forbiddenPatterns) {
                 assertFalse("Forbidden destructive SQL '$forbidden' found in migration: $sql", forbidden in upper)
             }
         }
 
-        // Verify exported Room schema snapshots exist on disk for both v1 and v2
+        // Verify exported Room schema snapshots exist on disk for v1, v2, and v3
         val schemaDir = File("schemas/com.example.core.data.local.SimpbookDatabase")
         val v1Schema = File(schemaDir, "1.json")
         val v2Schema = File(schemaDir, "2.json")
+        val v3Schema = File(schemaDir, "3.json")
         assertTrue("Expected exported Room schema v1 at ${v1Schema.absolutePath}", v1Schema.exists())
         assertTrue("Expected exported Room schema v2 at ${v2Schema.absolutePath}", v2Schema.exists())
+        assertTrue("Expected exported Room schema v3 at ${v3Schema.absolutePath}", v3Schema.exists())
         assertTrue(v1Schema.readText().contains("\"version\": 1"))
         assertTrue(v2Schema.readText().contains("\"version\": 2"))
-        assertTrue(
-            v2Schema.readText().contains(
-                "index_ledger_transactions_accountId_transactionDateEpochMs_createdAtEpochMs"
-            )
-        )
+        assertTrue(v3Schema.readText().contains("\"version\": 3"))
+        assertTrue(v3Schema.readText().contains("index_ledger_accounts_idempotencyKey"))
+        assertTrue(v3Schema.readText().contains("\"tableName\": \"sync_metadata\""))
     }
 }

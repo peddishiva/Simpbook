@@ -1,11 +1,15 @@
 package com.shivapeddi.simpbook.core.domain
 
 import com.shivapeddi.simpbook.core.domain.model.SyncStatus
+import com.shivapeddi.simpbook.core.domain.sync.CloudAuthSession
+import com.shivapeddi.simpbook.core.domain.sync.MerchantAccountStatus
+import com.shivapeddi.simpbook.core.domain.sync.MerchantOwnershipState
 import com.shivapeddi.simpbook.core.domain.sync.RemoteSyncAckResult
 import com.shivapeddi.simpbook.core.domain.sync.RemoteSyncUploadRequest
 import com.shivapeddi.simpbook.core.domain.sync.SyncFailureReason
 import com.shivapeddi.simpbook.core.domain.sync.SyncStateMachine
 import com.shivapeddi.simpbook.core.domain.sync.UnconfiguredRemoteSyncGateway
+import com.shivapeddi.simpbook.core.domain.sync.VerifiedMerchantProfile
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -140,7 +144,7 @@ class SyncStateMachineTest {
     }
 
     @Test
-    fun retryableFailuresIncrementRetryCountAndHaltOnAuthFailure() {
+    fun retryableFailuresIncrementRetryCountAndHaltOnAuthOrInactiveMerchant() {
         val request = sampleRequest()
 
         val timeoutTransition = SyncStateMachine.evaluateOutcome(
@@ -172,5 +176,85 @@ class SyncStateMachineTest {
         assertTrue(authTransition.shouldPersistUpdate)
         assertTrue(authTransition.shouldHaltBatch)
         assertEquals(SyncFailureReason.AUTHENTICATION_REQUIRED, authTransition.failureReason)
+
+        val inactiveTransition = SyncStateMachine.evaluateOutcome(
+            request = request,
+            currentStatus = SyncStatus.PENDING,
+            currentRetryCount = 0,
+            result = RemoteSyncAckResult.RetryableFailure(
+                reason = SyncFailureReason.MERCHANT_NOT_ACTIVE,
+                message = "Merchant account is PENDING_DELETION"
+            )
+        )
+        assertEquals(SyncStatus.FAILED, inactiveTransition.newStatus)
+        assertTrue(inactiveTransition.shouldHaltBatch)
+        assertEquals(SyncFailureReason.MERCHANT_NOT_ACTIVE, inactiveTransition.failureReason)
+    }
+
+    @Test
+    fun permanentConflictQuarantinesItemAndOwnershipBlockedHaltsWithoutMutation() {
+        val request = sampleRequest()
+
+        val conflict = SyncStateMachine.evaluateOutcome(
+            request = request,
+            currentStatus = SyncStatus.PENDING,
+            currentRetryCount = 0,
+            result = RemoteSyncAckResult.PermanentConflict(
+                errorCode = "40903",
+                message = "IDEMPOTENCY_KEY_REUSE_MISMATCH"
+            )
+        )
+        assertEquals(SyncStatus.CONFLICT, conflict.newStatus)
+        assertEquals(1, conflict.newRetryCount)
+        assertTrue(conflict.shouldPersistUpdate)
+        assertFalse(conflict.shouldHaltBatch)
+        assertFalse(conflict.wasAcknowledged)
+        assertEquals(SyncFailureReason.PERMANENT_CONFLICT, conflict.failureReason)
+
+        val blocked = SyncStateMachine.evaluateOutcome(
+            request = request,
+            currentStatus = SyncStatus.PENDING,
+            currentRetryCount = 0,
+            result = RemoteSyncAckResult.OwnershipBlocked("Merchant mismatch")
+        )
+        assertEquals(SyncStatus.PENDING, blocked.newStatus)
+        assertEquals(0, blocked.newRetryCount)
+        assertFalse(blocked.shouldPersistUpdate)
+        assertTrue(blocked.shouldHaltBatch)
+        assertFalse(blocked.wasAcknowledged)
+        assertEquals(SyncFailureReason.MERCHANT_OWNERSHIP_BLOCKED, blocked.failureReason)
+    }
+
+    @Test
+    fun cloudSessionRedactsTokensAndOwnershipStateAllowsSyncOnlyForActiveVerifiedMatch() {
+        val session = CloudAuthSession(
+            accessToken = "super_secret_access_jwt_12345",
+            refreshToken = "super_secret_refresh_token_67890",
+            userId = "00000000-0000-0000-0000-000000000001",
+            email = "merchant@example.com",
+            expiresAtEpochMs = 1_765_003_600_000L
+        )
+        val rendered = session.toString()
+        assertFalse(rendered.contains("super_secret_access_jwt_12345"))
+        assertFalse(rendered.contains("super_secret_refresh_token_67890"))
+        assertTrue(rendered.contains("[REDACTED]"))
+        assertTrue(session.isExpiredOrExpiringSoon(nowEpochMs = 1_765_003_550_000L))
+        assertFalse(session.isExpiredOrExpiringSoon(nowEpochMs = 1_765_000_000_000L))
+
+        val activeProfile = VerifiedMerchantProfile(
+            merchantId = "m_1",
+            shopName = "Sri Lakshmi Kirana",
+            preferredLanguage = "en",
+            accountStatus = MerchantAccountStatus.ACTIVE,
+            lastSyncSeq = 0L
+        )
+        val pendingDeleteProfile = activeProfile.copy(accountStatus = MerchantAccountStatus.PENDING_DELETION)
+
+        assertFalse(MerchantOwnershipState.Unauthenticated.isSyncAllowed)
+        assertFalse(MerchantOwnershipState.AuthenticatedUnverified("m_1", "a@b.com").isSyncAllowed)
+        assertFalse(MerchantOwnershipState.RequiresFirstBindConfirmation(activeProfile, "a@b.com").isSyncAllowed)
+        assertFalse(MerchantOwnershipState.MerchantMismatch("m_old", "m_new", "a@b.com").isSyncAllowed)
+        assertFalse(MerchantOwnershipState.VerifiedMatch(pendingDeleteProfile, "a@b.com").isSyncAllowed)
+        assertTrue(MerchantOwnershipState.VerifiedMatch(activeProfile, "a@b.com").isSyncAllowed)
     }
 }
