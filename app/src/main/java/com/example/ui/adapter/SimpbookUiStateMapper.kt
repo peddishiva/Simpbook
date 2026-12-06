@@ -9,10 +9,12 @@ import com.shivapeddi.simpbook.core.domain.model.AppLanguage
 import com.shivapeddi.simpbook.core.domain.model.LedgerTransaction
 import com.shivapeddi.simpbook.core.domain.model.SyncStatus
 import com.shivapeddi.simpbook.core.domain.model.TransactionType
+import com.shivapeddi.simpbook.core.domain.sync.SyncConflictDetailCodec
 import com.shivapeddi.simpbook.composeapp.ledger.FeedbackBannerUi
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerAccountPageUi
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerAccountType
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerAuditLogUi
+import com.shivapeddi.simpbook.composeapp.ledger.LedgerCloudSyncState
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerLanguage
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerOverlayUi
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerScreenUiState
@@ -78,7 +80,8 @@ object SimpbookUiStateMapper {
                 formattedTotalAdditions = FinancialCalculator.formatPaiseToInr(totalAdditions),
                 formattedTotalReductions = FinancialCalculator.formatPaiseToInr(totalReductions),
                 activeTransactionCount = summary?.activeTransactionCount ?: 0,
-                transactions = mappedTxs
+                transactions = mappedTxs,
+                requiresReconciliation = summary?.requiresAuthoritativeReconciliation ?: false
             )
         }
 
@@ -155,14 +158,61 @@ object SimpbookUiStateMapper {
         }
 
         val mappedSyncQueue = state.syncQueue.map { entry ->
+            val lastError = entry.lastError
+            val decodedConflict = if (entry.status == SyncStatus.CONFLICT) {
+                SyncConflictDetailCodec.decode(lastError)
+            } else {
+                null
+            }
+            val detailText = when {
+                decodedConflict != null -> {
+                    val winnerNote = decodedConflict.winningCorrectionId
+                        ?.let { " · Cloud winner: $it" }
+                        .orEmpty()
+                    "${decodedConflict.errorCode}: ${decodedConflict.message}$winnerNote"
+                }
+                lastError?.startsWith("RECONCILED|") == true ->
+                    lastError.removePrefix("RECONCILED|").trim()
+                entry.status == SyncStatus.FAILED -> lastError
+                else -> null
+            }
             LedgerSyncItemUi(
                 id = entry.id,
                 entityType = entry.entityType,
                 idempotencyKey = entry.idempotencyKey,
                 payloadPreview = entry.payloadJson,
                 status = entry.status.toShared(),
-                statusLabel = entry.status.label
+                statusLabel = if (lastError?.startsWith("RECONCILED|") == true &&
+                    entry.status == SyncStatus.SYNCED
+                ) {
+                    "Reconciled"
+                } else {
+                    entry.status.label
+                },
+                statusDetail = detailText
             )
+        }
+
+        val allTransactions = state.transactionsByAccount.values.flatten()
+        val hasConflict = state.syncQueue.any { it.status == SyncStatus.CONFLICT } ||
+            state.accounts.any { it.syncStatus == SyncStatus.CONFLICT } ||
+            allTransactions.any { it.syncStatus == SyncStatus.CONFLICT } ||
+            state.balancesByAccount.values.any { it.requiresAuthoritativeReconciliation }
+        val hasFailed = state.syncQueue.any { it.status == SyncStatus.FAILED } ||
+            state.accounts.any { it.syncStatus == SyncStatus.FAILED } ||
+            allTransactions.any { it.syncStatus == SyncStatus.FAILED }
+        val hasPending = state.syncQueue.any { it.status == SyncStatus.PENDING } ||
+            state.accounts.any { it.syncStatus == SyncStatus.PENDING } ||
+            allTransactions.any { it.syncStatus == SyncStatus.PENDING }
+
+        val overallSyncState = when {
+            state.isSyncing -> LedgerCloudSyncState.SYNCING
+            hasConflict -> LedgerCloudSyncState.CONFLICT
+            state.isCloudOffline -> LedgerCloudSyncState.OFFLINE
+            hasFailed -> LedgerCloudSyncState.FAILED
+            hasPending -> LedgerCloudSyncState.PENDING
+            state.isCloudSyncConfigured && state.hasVerifiedCloudSyncEvidence -> LedgerCloudSyncState.SYNCED
+            else -> LedgerCloudSyncState.PENDING
         }
 
         return LedgerScreenUiState(
@@ -188,7 +238,9 @@ object SimpbookUiStateMapper {
                 )
             },
             activeOverlay = mappedOverlay,
-            isDebugBuild = state.isDebugBuild
+            isDebugBuild = state.isDebugBuild,
+            cloudSyncState = overallSyncState,
+            isSyncing = state.isSyncing
         )
     }
 
@@ -264,5 +316,5 @@ fun SyncStatus.toShared(): LedgerSyncStatus = when (this) {
     SyncStatus.PENDING -> LedgerSyncStatus.PENDING
     SyncStatus.SYNCED -> LedgerSyncStatus.SYNCED
     SyncStatus.FAILED -> LedgerSyncStatus.FAILED
-    SyncStatus.CONFLICT -> LedgerSyncStatus.FAILED
+    SyncStatus.CONFLICT -> LedgerSyncStatus.CONFLICT
 }

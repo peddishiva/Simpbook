@@ -24,6 +24,9 @@ interface LedgerRepository {
 
     fun observeSyncQueue(): Flow<List<SyncQueueEntry>>
 
+    fun observeSyncMetadata(): Flow<com.shivapeddi.simpbook.core.domain.sync.SyncMetadata> =
+        kotlinx.coroutines.flow.flowOf(com.shivapeddi.simpbook.core.domain.sync.SyncMetadata())
+
     suspend fun getAccountById(accountId: String): LedgerAccount?
 
     suspend fun findAccountByNameFuzzy(query: String): LedgerAccount?
@@ -93,6 +96,26 @@ interface LedgerRepository {
      * records only when sync succeeds without unconfigured/offline/retryable failures.
      */
     suspend fun processPendingSyncQueue(): Result<Int>
+
+    /**
+     * `true` when authenticated cloud pull synchronization is configured and wired.
+     */
+    val isPullSyncConfigured: Boolean
+        get() = false
+
+    /**
+     * Downloads authenticated cloud deltas via `(sync_seq, id)` keyset pagination, validates merchant
+     * ownership and parent dependencies, reconciles `40901` conflicts without discarding pending
+     * local entries or audit history, and advances `lastPullSyncSeq` atomically.
+     */
+    suspend fun pullCloudUpdates(): Result<com.shivapeddi.simpbook.core.domain.sync.SyncPullSummary> =
+        Result.success(
+            com.shivapeddi.simpbook.core.domain.sync.SyncPullSummary(
+                backendConfigured = false,
+                isOffline = false,
+                message = "Cloud pull sync backend is not configured. Ledger records remain safely saved locally."
+            )
+        )
 
     /**
      * Explicit, development-only manual action to populate sample ledger records into an empty ledger.

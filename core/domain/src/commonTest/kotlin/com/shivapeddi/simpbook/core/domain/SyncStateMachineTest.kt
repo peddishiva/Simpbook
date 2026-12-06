@@ -398,4 +398,20 @@ class SyncStateMachineTest {
         assertFalse(MerchantOwnershipState.VerifiedMatch(pendingDeleteProfile, "a@b.com").isSyncAllowed)
         assertTrue(MerchantOwnershipState.VerifiedMatch(activeProfile, "a@b.com").isSyncAllowed)
     }
+
+    @Test
+    fun extractWinningCorrectionIdHandlesKeyValueAndBarePhase3ADetailToken() {
+        assertEquals(
+            "tx_corr_remote_1",
+            SyncConflictDetailCodec.extractWinningCorrectionId("winning_correction_id=tx_corr_remote_1")
+        )
+        assertEquals(
+            "tx_corr_remote_2",
+            SyncConflictDetailCodec.extractWinningCorrectionId("tx_corr_remote_2")
+        )
+        assertEquals(null, SyncConflictDetailCodec.extractWinningCorrectionId("   "))
+
+        val unconfiguredPull = com.shivapeddi.simpbook.core.domain.sync.UnconfiguredRemotePullGateway()
+        assertFalse(unconfiguredPull.isConfigured)
+    }
 }

@@ -402,7 +402,7 @@ private fun ExpandedTransactionDetailContent(
             ) {
                 if (record.isBackdated) {
                     StatusMiniChip(
-                        label = "Backdated",
+                        label = LedgerStrings.backdatedLabel(language),
                         textColor = colors.warningInk,
                         bgColor = colors.warningSoftBg,
                         borderColor = colors.warningBorder
@@ -410,14 +410,14 @@ private fun ExpandedTransactionDetailContent(
                 }
                 if (record.isReversedByCorrection) {
                     StatusMiniChip(
-                        label = "Superseded by Audit Correction",
+                        label = LedgerStrings.supersededByCorrectionLabel(language),
                         textColor = colors.warningInk,
                         bgColor = colors.warningSoftBg,
                         borderColor = colors.warningBorder
                     )
                 } else if (record.isCorrectionEntry) {
                     StatusMiniChip(
-                        label = "Audit Correction",
+                        label = LedgerStrings.auditCorrectionLabel(language),
                         textColor = colors.warningInk,
                         bgColor = colors.warningSoftBg,
                         borderColor = colors.warningBorder
@@ -484,7 +484,7 @@ private fun ExpandedTransactionDetailContent(
         if (!record.correctionReason.isNullOrBlank()) {
             Spacer(modifier = Modifier.height(8.dp))
             HighlightedText(
-                text = "Correction note: ${record.correctionReason}",
+                text = LedgerStrings.correctionNoteLabel(record.correctionReason, language),
                 query = searchQuery,
                 style = MaterialTheme.typography.labelMedium.copy(
                     color = colors.warningInk
@@ -533,7 +533,8 @@ private fun ExpandedTransactionDetailContent(
                 }
             }
 
-            if (!record.isReversedByCorrection) {
+            // Correction entries cannot be corrected a second time (matches repository rule).
+            if (!record.isReversedByCorrection && !record.isCorrectionEntry) {
                 Surface(
                     color = colors.ledgerSurface,
                     shape = RoundedCornerShape(10.dp),

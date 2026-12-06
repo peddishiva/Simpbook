@@ -15,6 +15,7 @@ import com.shivapeddi.simpbook.core.domain.model.AuditLogEntry
 import com.shivapeddi.simpbook.core.domain.model.LedgerAccount
 import com.shivapeddi.simpbook.core.domain.model.LedgerTransaction
 import com.shivapeddi.simpbook.core.domain.model.SyncQueueEntry
+import com.shivapeddi.simpbook.core.domain.model.SyncStatus
 import com.shivapeddi.simpbook.core.domain.model.TransactionType
 import com.shivapeddi.simpbook.core.domain.model.VoiceInterpretationResult
 import com.shivapeddi.simpbook.core.domain.repository.LedgerRepository
@@ -23,6 +24,8 @@ import com.shivapeddi.simpbook.core.domain.sync.CloudAuthError
 import com.shivapeddi.simpbook.core.domain.sync.CloudAuthException
 import com.shivapeddi.simpbook.core.domain.sync.MerchantOwnershipState
 import com.shivapeddi.simpbook.core.domain.sync.SyncFailureReason
+import com.shivapeddi.simpbook.core.domain.sync.SyncMetadata
+import com.shivapeddi.simpbook.core.domain.sync.SyncPullSummary
 import com.shivapeddi.simpbook.core.domain.sync.SyncTriggerMode
 import com.shivapeddi.simpbook.core.domain.voice.VoiceIntentInterpreter
 import kotlinx.coroutines.CancellationException
@@ -103,7 +106,11 @@ data class SimpbookUiState(
     val activeOverlay: NotebookOverlay = NotebookOverlay.None,
     val searchQuery: String = "",
     val filterAccountType: AccountType? = null,
-    val isDebugBuild: Boolean = false
+    val isDebugBuild: Boolean = false,
+    val isSyncing: Boolean = false,
+    val isCloudOffline: Boolean = false,
+    val isCloudSyncConfigured: Boolean = false,
+    val hasVerifiedCloudSyncEvidence: Boolean = false
 ) {
     val currentAccount: LedgerAccount?
         get() = accounts.getOrNull(currentPageIndex.coerceIn(0, (accounts.size - 1).coerceAtLeast(0)))
@@ -144,6 +151,8 @@ class SimpbookViewModel(
     private val _activeOverlay = MutableStateFlow<NotebookOverlay>(NotebookOverlay.None)
     private val _searchQuery = MutableStateFlow("")
     private val _filterAccountType = MutableStateFlow<AccountType?>(null)
+    private val _isSyncing = MutableStateFlow(false)
+    private val _isCloudOffline = MutableStateFlow(false)
     private var voiceInterpretationJob: Job? = null
     private var voiceInterpretationSeq: Long = 0L
     private var manualSyncJob: Job? = null
@@ -152,7 +161,13 @@ class SimpbookViewModel(
     private data class LedgerCoreSnapshot(
         val accounts: List<LedgerAccount>,
         val allTransactions: List<LedgerTransaction>,
-        val syncQueue: List<SyncQueueEntry>
+        val syncQueue: List<SyncQueueEntry>,
+        val syncMetadata: SyncMetadata
+    )
+
+    private data class SyncSignalsSnapshot(
+        val isSyncing: Boolean,
+        val isCloudOffline: Boolean
     )
 
     private data class MerchantPrefsSnapshot(
@@ -165,9 +180,14 @@ class SimpbookViewModel(
     private val ledgerCoreFlow = combine(
         repository.observeAllAccounts(),
         repository.observeAllTransactions(),
-        repository.observeSyncQueue()
-    ) { accounts, transactions, syncQueue ->
-        LedgerCoreSnapshot(accounts, transactions, syncQueue)
+        repository.observeSyncQueue(),
+        repository.observeSyncMetadata()
+    ) { accounts, transactions, syncQueue, syncMetadata ->
+        LedgerCoreSnapshot(accounts, transactions, syncQueue, syncMetadata)
+    }
+
+    private val syncSignalsFlow = combine(_isSyncing, _isCloudOffline) { syncing, offline ->
+        SyncSignalsSnapshot(syncing, offline)
     }
 
     private val merchantPrefsFlow = combine(
@@ -208,7 +228,8 @@ class SimpbookViewModel(
         _activeOverlay,
         _searchQuery,
         _filterAccountType,
-        activeAuditLogsFlow
+        activeAuditLogsFlow,
+        syncSignalsFlow
     ) { values ->
         val core = values[0] as LedgerCoreSnapshot
         val prefs = values[1] as MerchantPrefsSnapshot
@@ -222,6 +243,7 @@ class SimpbookViewModel(
         val filterType = values[9] as AccountType?
         @Suppress("UNCHECKED_CAST")
         val auditLogs = values[10] as List<AuditLogEntry>
+        val syncSignals = values[11] as SyncSignalsSnapshot
 
         val groupedTx = core.allTransactions.groupBy { it.accountId }
         val balancesMap = LinkedHashMap<String, AccountBalanceSummary>(core.accounts.size)
@@ -235,6 +257,16 @@ class SimpbookViewModel(
                 chronologicalTransactions = accountTxs
             )
         }
+
+        val hasPositiveQueueEvidence = core.syncQueue.isNotEmpty() &&
+            core.syncQueue.all { it.status == SyncStatus.SYNCED && !it.serverReceiptId.isNullOrBlank() }
+        val hasPositiveMetadataEvidence = core.syncMetadata.linkedMerchantId != null &&
+            core.syncMetadata.syncBlockedReason.isNullOrBlank() &&
+            (core.syncMetadata.lastPullSyncSeq > 0L ||
+                core.syncMetadata.lastPullEpochMs != null ||
+                core.syncMetadata.lastPushEpochMs != null)
+        val verifiedSyncEvidence = isCloudSyncConfigured &&
+            (hasPositiveQueueEvidence || hasPositiveMetadataEvidence)
 
         val safeIndex = if (core.accounts.isEmpty()) 0 else rawPageIndex.coerceIn(0, core.accounts.size - 1)
 
@@ -258,7 +290,11 @@ class SimpbookViewModel(
             activeOverlay = overlay,
             searchQuery = search,
             filterAccountType = filterType,
-            isDebugBuild = isDebugBuild
+            isDebugBuild = isDebugBuild,
+            isSyncing = syncSignals.isSyncing,
+            isCloudOffline = syncSignals.isCloudOffline,
+            isCloudSyncConfigured = isCloudSyncConfigured,
+            hasVerifiedCloudSyncEvidence = verifiedSyncEvidence
         )
     }.stateIn(
         scope = viewModelScope,
@@ -336,6 +372,8 @@ class SimpbookViewModel(
     }
 
     fun openOverlay(overlay: NotebookOverlay) {
+        // Clear stale banners from prior actions so newly opened modals never display outdated notices.
+        _assistantBanner.value = null
         _activeOverlay.value = overlay
     }
 
@@ -672,12 +710,13 @@ class SimpbookViewModel(
             return
         }
         manualSyncJob = viewModelScope.launch {
+            _isSyncing.value = true
             try {
                 // Serialize against any in-flight sign-out so a departing session is never reused.
                 signOutJob?.join()
 
                 // If cloud sync is configured and a restored session awaits ownership verification,
-                // verify merchant ownership via rpc_bootstrap_merchant before invoking push RPCs.
+                // verify merchant ownership via rpc_bootstrap_merchant before invoking push/pull RPCs.
                 if (cloudAuthManager != null) {
                     if (cloudAuthManager.ownershipState.value is MerchantOwnershipState.Unauthenticated) {
                         cloudAuthManager.restoreSession()
@@ -693,6 +732,7 @@ class SimpbookViewModel(
                         if (verifyResult.isFailure) {
                             val err = verifyResult.exceptionOrNull()
                             val authErr = (err as? CloudAuthException)?.error
+                            _isCloudOffline.value = authErr == CloudAuthError.NetworkFailure
                             _assistantBanner.value = when (authErr) {
                                 CloudAuthError.NetworkFailure -> AssistantBannerMessage(
                                     title = "Offline — Saved Locally",
@@ -722,87 +762,149 @@ class SimpbookViewModel(
                     }
                 }
 
-                val result = repository.syncPendingQueue(SyncTriggerMode.MANUAL)
-                result.fold(
-                    onSuccess = { summary ->
-                        _assistantBanner.value = when {
-                            !summary.backendConfigured -> AssistantBannerMessage(
-                                title = "Cloud Sync Not Configured",
-                                body = if (summary.remainingPendingCount > 0) {
-                                    "All ${summary.remainingPendingCount} ledger records remain safely saved locally on this device (Pending Sync)."
-                                } else {
-                                    "Cloud sync backend is not configured. All ledger data is stored locally on this device."
-                                },
-                                isClarificationOrError = true
-                            )
-                            summary.ownershipBlocked -> when (cloudAuthManager?.ownershipState?.value) {
-                                is MerchantOwnershipState.MerchantMismatch -> AssistantBannerMessage(
-                                    title = "Cloud Sync Blocked — Account Mismatch",
-                                    body = "This ledger is linked to another merchant account. Local records are safe and unchanged; sign in with the linked account to sync.",
-                                    isClarificationOrError = true
-                                )
-                                is MerchantOwnershipState.RequiresFirstBindConfirmation -> AssistantBannerMessage(
-                                    title = "Ledger Linking Confirmation Required",
-                                    body = "Confirm first-time merchant linking before uploading local ledger records to the cloud.",
-                                    isClarificationOrError = true
-                                )
-                                else -> AssistantBannerMessage(
-                                    title = "Cloud Sign-In or Verification Required",
-                                    body = summary.message,
-                                    isClarificationOrError = true
-                                )
-                            }
-                            summary.isOffline -> AssistantBannerMessage(
-                                title = "Offline — Saved Locally",
-                                body = "No network connection. ${summary.remainingPendingCount} record(s) stay queued locally and will retry when online.",
-                                isClarificationOrError = true
-                            )
-                            summary.conflictCount > 0 -> AssistantBannerMessage(
-                                title = "Sync Conflict Quarantined",
-                                body = summary.message,
-                                isClarificationOrError = true
-                            )
-                            summary.failedRetryableCount > 0 -> {
-                                val failureTitle = when (summary.lastFailureReason) {
-                                    SyncFailureReason.AUTHENTICATION_REQUIRED -> "Cloud Sign-In Required"
-                                    SyncFailureReason.AUTHORIZATION_FORBIDDEN -> "Cloud Sync Permission Denied"
-                                    SyncFailureReason.MERCHANT_NOT_ACTIVE -> "Merchant Account Inactive"
-                                    else -> "Sync Incomplete — Retry Queued"
-                                }
-                                AssistantBannerMessage(
-                                    title = failureTitle,
-                                    body = summary.message,
-                                    isClarificationOrError = true
-                                )
-                            }
-                            summary.deferredCount > 0 || summary.cappedRetryCount > 0 -> AssistantBannerMessage(
-                                title = "Sync Deferred — Retry Pending",
-                                body = summary.message,
-                                isClarificationOrError = true
-                            )
-                            summary.acknowledgedCount > 0 -> AssistantBannerMessage(
-                                title = "Cloud Sync Confirmed ✓",
-                                body = summary.message,
-                                isClarificationOrError = false
-                            )
-                            else -> AssistantBannerMessage(
-                                title = "All Records Confirmed ✓",
-                                body = summary.message,
-                                isClarificationOrError = false
-                            )
-                        }
-                    },
-                    onFailure = { err ->
+                val pushResult = repository.syncPendingQueue(SyncTriggerMode.MANUAL)
+                val pushSummary = pushResult.getOrElse { err ->
+                    _isCloudOffline.value = false
+                    _assistantBanner.value = AssistantBannerMessage(
+                        title = "Sync Queued for Retry",
+                        body = err.localizedMessage ?: "Records remain safely saved locally for retry.",
+                        isClarificationOrError = true
+                    )
+                    return@launch
+                }
+
+                val shouldPull = pushSummary.backendConfigured &&
+                    !pushSummary.isOffline &&
+                    !pushSummary.ownershipBlocked &&
+                    repository.isPullSyncConfigured
+
+                val pullSummary: SyncPullSummary? = if (shouldPull) {
+                    repository.pullCloudUpdates().getOrElse { err ->
+                        _isCloudOffline.value = false
                         _assistantBanner.value = AssistantBannerMessage(
-                            title = "Sync Queued for Retry",
-                            body = err.localizedMessage ?: "Records remain safely saved locally for retry.",
+                            title = "Cloud Pull Failed — Retry Queued",
+                            body = err.localizedMessage ?: "Cloud pull could not be applied cleanly; local records remain safe.",
+                            isClarificationOrError = true
+                        )
+                        return@launch
+                    }
+                } else {
+                    null
+                }
+
+                val offlineNow = pushSummary.isOffline || (pullSummary?.isOffline == true)
+                _isCloudOffline.value = offlineNow
+
+                val effectiveConflicts = when {
+                    pullSummary != null && pullSummary.lastFailureReason == null -> pullSummary.remainingConflictCount
+                    else -> pushSummary.conflictCount
+                }
+                val reconciledCount = pullSummary?.reconciledConflictCount ?: 0
+
+                _assistantBanner.value = when {
+                    !pushSummary.backendConfigured -> AssistantBannerMessage(
+                        title = "Cloud Sync Not Configured",
+                        body = if (pushSummary.remainingPendingCount > 0) {
+                            "All ${pushSummary.remainingPendingCount} ledger records remain safely saved locally on this device (Pending Sync)."
+                        } else {
+                            "Cloud sync backend is not configured. All ledger data is stored locally on this device."
+                        },
+                        isClarificationOrError = true
+                    )
+                    pushSummary.ownershipBlocked || (pullSummary?.ownershipBlocked == true) -> when (cloudAuthManager?.ownershipState?.value) {
+                        is MerchantOwnershipState.MerchantMismatch -> AssistantBannerMessage(
+                            title = "Cloud Sync Blocked — Account Mismatch",
+                            body = "This ledger is linked to another merchant account. Local records are safe and unchanged; sign in with the linked account to sync.",
+                            isClarificationOrError = true
+                        )
+                        is MerchantOwnershipState.RequiresFirstBindConfirmation -> AssistantBannerMessage(
+                            title = "Ledger Linking Confirmation Required",
+                            body = "Confirm first-time merchant linking before uploading local ledger records to the cloud.",
+                            isClarificationOrError = true
+                        )
+                        else -> AssistantBannerMessage(
+                            title = "Cloud Sign-In or Verification Required",
+                            body = pullSummary?.takeIf { it.ownershipBlocked }?.message ?: pushSummary.message,
                             isClarificationOrError = true
                         )
                     }
-                )
+                    offlineNow -> AssistantBannerMessage(
+                        title = "Offline — Saved Locally",
+                        body = "No network connection. ${pushSummary.remainingPendingCount} record(s) stay queued locally and will retry when online.",
+                        isClarificationOrError = true
+                    )
+                    effectiveConflicts > 0 -> AssistantBannerMessage(
+                        title = "Sync Conflict Quarantined",
+                        body = pullSummary?.message ?: pushSummary.message,
+                        isClarificationOrError = true
+                    )
+                    pullSummary?.lastFailureReason != null -> {
+                        val pullFailTitle = when (pullSummary.lastFailureReason) {
+                            SyncFailureReason.AUTHENTICATION_REQUIRED -> "Cloud Sign-In Required"
+                            SyncFailureReason.AUTHORIZATION_FORBIDDEN -> "Cloud Sync Permission Denied"
+                            SyncFailureReason.MERCHANT_NOT_ACTIVE -> "Merchant Account Inactive"
+                            else -> "Sync Incomplete — Retry Queued"
+                        }
+                        AssistantBannerMessage(
+                            title = pullFailTitle,
+                            body = pullSummary.message,
+                            isClarificationOrError = true
+                        )
+                    }
+                    pushSummary.failedRetryableCount > 0 -> {
+                        val failureTitle = when (pushSummary.lastFailureReason) {
+                            SyncFailureReason.AUTHENTICATION_REQUIRED -> "Cloud Sign-In Required"
+                            SyncFailureReason.AUTHORIZATION_FORBIDDEN -> "Cloud Sync Permission Denied"
+                            SyncFailureReason.MERCHANT_NOT_ACTIVE -> "Merchant Account Inactive"
+                            else -> "Sync Incomplete — Retry Queued"
+                        }
+                        AssistantBannerMessage(
+                            title = failureTitle,
+                            body = pushSummary.message,
+                            isClarificationOrError = true
+                        )
+                    }
+                    reconciledCount > 0 -> AssistantBannerMessage(
+                        title = "Conflicts Reconciled ✓",
+                        body = buildString {
+                            if (pushSummary.acknowledgedCount > 0) {
+                                append("Confirmed ${pushSummary.acknowledgedCount} upload(s). ")
+                            }
+                            append(pullSummary?.message.orEmpty())
+                        }.trim(),
+                        isClarificationOrError = false
+                    )
+                    pushSummary.deferredCount > 0 || pushSummary.cappedRetryCount > 0 -> AssistantBannerMessage(
+                        title = "Sync Deferred — Retry Pending",
+                        body = pushSummary.message,
+                        isClarificationOrError = true
+                    )
+                    pushSummary.acknowledgedCount > 0 ||
+                        (pullSummary != null && (pullSummary.pulledAccountCount > 0 ||
+                            pullSummary.pulledTransactionCount > 0 ||
+                            pullSummary.pulledAuditLogCount > 0)) -> AssistantBannerMessage(
+                        title = "Cloud Sync Confirmed ✓",
+                        body = if (pullSummary != null) {
+                            if (pushSummary.acknowledgedCount > 0) {
+                                "${pushSummary.message} ${pullSummary.message}"
+                            } else {
+                                pullSummary.message
+                            }
+                        } else {
+                            pushSummary.message
+                        },
+                        isClarificationOrError = false
+                    )
+                    else -> AssistantBannerMessage(
+                        title = "All Records Confirmed ✓",
+                        body = pushSummary.message,
+                        isClarificationOrError = false
+                    )
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } finally {
+                _isSyncing.value = false
                 if (manualSyncJob === coroutineContext[Job]) {
                     manualSyncJob = null
                 }

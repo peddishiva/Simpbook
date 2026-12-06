@@ -1,15 +1,8 @@
 package com.example.core.data.ai
 
 import android.util.Log
-import com.shivapeddi.simpbook.core.domain.finance.FinancialCalculator
-import com.shivapeddi.simpbook.core.domain.model.AccountType
-import com.shivapeddi.simpbook.core.domain.model.AppLanguage
-import com.shivapeddi.simpbook.core.domain.model.LedgerAccount
-import com.shivapeddi.simpbook.core.domain.model.TransactionType
-import com.shivapeddi.simpbook.core.domain.model.VoiceInterpretationResult
-import com.shivapeddi.simpbook.core.domain.voice.OfflineVoiceCommandParser
-import com.shivapeddi.simpbook.core.domain.voice.VoiceIntentInterpreter
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.QuotaExceededException
@@ -20,10 +13,21 @@ import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
+import com.shivapeddi.simpbook.core.domain.finance.FinancialCalculator
+import com.shivapeddi.simpbook.core.domain.model.AccountType
+import com.shivapeddi.simpbook.core.domain.model.AppLanguage
+import com.shivapeddi.simpbook.core.domain.model.LedgerAccount
+import com.shivapeddi.simpbook.core.domain.model.TransactionType
+import com.shivapeddi.simpbook.core.domain.model.VoiceInterpretationResult
+import com.shivapeddi.simpbook.core.domain.voice.OfflineVoiceCommandParser
+import com.shivapeddi.simpbook.core.domain.voice.VoiceIntentInterpreter
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 
@@ -58,7 +62,18 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
  * 4. If the device is offline or the cloud model is unreachable, falls back gracefully to
  *    [OfflineVoiceCommandParser] while clearly labeling the parser source.
  */
-class GeminiVoiceInterpreter : VoiceIntentInterpreter {
+class GeminiVoiceInterpreter(
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val isFirebaseConfigured: () -> Boolean = {
+        try {
+            FirebaseApp.getInstance()
+            true
+        } catch (_: IllegalStateException) {
+            false
+        }
+    },
+    private val remoteJsonFetcher: (suspend (String) -> String)? = null
+) : VoiceIntentInterpreter {
 
     private val intentSchema = Schema.obj(
         properties = mapOf(
@@ -182,7 +197,18 @@ class GeminiVoiceInterpreter : VoiceIntentInterpreter {
         currentAccount: LedgerAccount?,
         language: AppLanguage,
         nowEpochMs: Long
-    ): VoiceInterpretationResult {
+    ): VoiceInterpretationResult = withContext(ioDispatcher) {
+        if (!isFirebaseConfigured()) {
+            Log.i(TAG, "FirebaseApp is not configured; using offline rule parser")
+            return@withContext OfflineVoiceCommandParser.parseCommand(
+                rawTranscript = transcript,
+                existingAccounts = existingAccounts,
+                currentAccount = currentAccount,
+                language = language,
+                nowEpochMs = nowEpochMs
+            )
+        }
+
         val knownAccountsContext = existingAccounts.joinToString("; ") {
             "Page #${it.pageNumber}: ${it.name} (${it.accountType.name})"
         }
@@ -193,8 +219,8 @@ class GeminiVoiceInterpreter : VoiceIntentInterpreter {
             Spoken Command: "$transcript"
         """.trimIndent()
 
-        return try {
-            val jsonString = runWithFallback { model ->
+        try {
+            val jsonString = remoteJsonFetcher?.invoke(prompt) ?: runWithFallback { model ->
                 val buffer = StringBuilder()
                 model.generateContentStream(prompt).collect { chunk ->
                     buffer.append(chunk.text.orEmpty())
@@ -204,7 +230,7 @@ class GeminiVoiceInterpreter : VoiceIntentInterpreter {
 
             if (jsonString.isBlank()) {
                 Log.w(TAG, "Gemini returned empty JSON; using offline rule parser")
-                return OfflineVoiceCommandParser.parseCommand(
+                return@withContext OfflineVoiceCommandParser.parseCommand(
                     rawTranscript = transcript,
                     existingAccounts = existingAccounts,
                     currentAccount = currentAccount,

@@ -2,6 +2,7 @@ package com.example.core.data.repository
 
 import com.example.core.data.local.AccountEntity
 import com.example.core.data.local.AuditLogEntity
+import com.example.core.data.local.PullPersistenceCoordinator
 import com.example.core.data.local.SimpbookDao
 import com.example.core.data.local.SimpbookSyncPersistenceDao
 import com.example.core.data.local.SyncQueueEntity
@@ -21,18 +22,24 @@ import com.shivapeddi.simpbook.core.domain.model.SyncQueueEntry
 import com.shivapeddi.simpbook.core.domain.model.SyncStatus
 import com.shivapeddi.simpbook.core.domain.model.TransactionType
 import com.shivapeddi.simpbook.core.domain.repository.LedgerRepository
+import com.shivapeddi.simpbook.core.domain.sync.RemotePullGateway
+import com.shivapeddi.simpbook.core.domain.sync.RemotePullResult
 import com.shivapeddi.simpbook.core.domain.sync.RemoteSyncAckResult
 import com.shivapeddi.simpbook.core.domain.sync.RemoteSyncGateway
 import com.shivapeddi.simpbook.core.domain.sync.RemoteSyncUploadRequest
 import com.shivapeddi.simpbook.core.domain.sync.SyncBatchSummary
 import com.shivapeddi.simpbook.core.domain.sync.SyncConflictDetailCodec
 import com.shivapeddi.simpbook.core.domain.sync.SyncFailureReason
+import com.shivapeddi.simpbook.core.domain.sync.SyncMetadata
+import com.shivapeddi.simpbook.core.domain.sync.SyncPullSummary
 import com.shivapeddi.simpbook.core.domain.sync.SyncStateMachine
 import com.shivapeddi.simpbook.core.domain.sync.SyncTriggerMode
+import com.shivapeddi.simpbook.core.domain.sync.UnconfiguredRemotePullGateway
 import com.shivapeddi.simpbook.core.domain.sync.UnconfiguredRemoteSyncGateway
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -47,8 +54,13 @@ class LedgerRepositoryImpl(
     private val dao: SimpbookDao,
     private val remoteSyncGateway: RemoteSyncGateway = UnconfiguredRemoteSyncGateway(),
     private val clock: () -> Long = { System.currentTimeMillis() },
-    private val syncPersistenceDao: SimpbookSyncPersistenceDao? = null
+    private val syncPersistenceDao: SimpbookSyncPersistenceDao? = null,
+    private val remotePullGateway: RemotePullGateway = UnconfiguredRemotePullGateway(),
+    private val pullPersistenceCoordinator: PullPersistenceCoordinator? = null
 ) : LedgerRepository {
+
+    override val isPullSyncConfigured: Boolean
+        get() = remotePullGateway.isConfigured && pullPersistenceCoordinator != null
 
     private val syncMutex = Mutex()
 
@@ -66,6 +78,9 @@ class LedgerRepositoryImpl(
 
     override fun observeSyncQueue(): Flow<List<SyncQueueEntry>> =
         dao.observeSyncQueue().map { list -> list.map { it.toDomain() } }
+
+    override fun observeSyncMetadata(): Flow<SyncMetadata> =
+        pullPersistenceCoordinator?.observeSyncMetadata() ?: flowOf(SyncMetadata())
 
     override suspend fun getAccountById(accountId: String): LedgerAccount? =
         dao.getAccountById(accountId)?.toDomain()
@@ -812,6 +827,103 @@ class LedgerRepositoryImpl(
             },
             onFailure = { Result.failure(it) }
         )
+    }
+
+    override suspend fun pullCloudUpdates(): Result<SyncPullSummary> {
+        return try {
+            syncMutex.withLock {
+                val coordinator = pullPersistenceCoordinator
+                if (!remotePullGateway.isConfigured || coordinator == null) {
+                    val currentCursor = coordinator?.getLastPullSyncSeq()
+                        ?: dao.getSyncMetadata()?.lastPullSyncSeq ?: 0L
+                    return@withLock Result.success(
+                        SyncPullSummary(
+                            backendConfigured = false,
+                            isOffline = false,
+                            newPullCursorSyncSeq = currentCursor,
+                            message = "Cloud pull sync backend is not configured. Ledger records remain safely saved locally."
+                        )
+                    )
+                }
+
+                val currentCursor = coordinator.getLastPullSyncSeq()
+                when (val pullResult = remotePullGateway.pullUpdates(afterSyncSeq = currentCursor)) {
+                    is RemotePullResult.BackendNotConfigured -> Result.success(
+                        SyncPullSummary(
+                            backendConfigured = false,
+                            isOffline = false,
+                            newPullCursorSyncSeq = currentCursor,
+                            message = pullResult.reason
+                        )
+                    )
+
+                    is RemotePullResult.Offline -> Result.success(
+                        SyncPullSummary(
+                            backendConfigured = true,
+                            isOffline = true,
+                            newPullCursorSyncSeq = currentCursor,
+                            lastFailureReason = SyncFailureReason.OFFLINE_OR_NETWORK,
+                            message = pullResult.reason
+                        )
+                    )
+
+                    is RemotePullResult.OwnershipBlocked -> Result.success(
+                        SyncPullSummary(
+                            backendConfigured = true,
+                            isOffline = false,
+                            ownershipBlocked = true,
+                            newPullCursorSyncSeq = currentCursor,
+                            lastFailureReason = SyncFailureReason.MERCHANT_OWNERSHIP_BLOCKED,
+                            message = pullResult.reason
+                        )
+                    )
+
+                    is RemotePullResult.RetryableFailure -> Result.success(
+                        SyncPullSummary(
+                            backendConfigured = true,
+                            isOffline = false,
+                            newPullCursorSyncSeq = currentCursor,
+                            lastFailureReason = pullResult.reason,
+                            message = pullResult.message
+                        )
+                    )
+
+                    is RemotePullResult.Success -> {
+                        val applied = coordinator.applyPullSnapshotTransactional(pullResult)
+                        val msg = buildString {
+                            append(
+                                "Pulled ${applied.appliedAccountCount} account(s), " +
+                                    "${applied.appliedTransactionCount} transaction(s), " +
+                                    "${applied.appliedAuditLogCount} audit record(s)."
+                            )
+                            if (applied.reconciledConflictCount > 0) {
+                                append(" Reconciled ${applied.reconciledConflictCount} conflict(s) with authoritative cloud data.")
+                            }
+                            if (applied.remainingConflictCount > 0) {
+                                append(" ${applied.remainingConflictCount} conflict(s) remain quarantined.")
+                            }
+                        }
+                        Result.success(
+                            SyncPullSummary(
+                                backendConfigured = true,
+                                isOffline = false,
+                                pulledAccountCount = applied.appliedAccountCount,
+                                pulledTransactionCount = applied.appliedTransactionCount,
+                                pulledAuditLogCount = applied.appliedAuditLogCount,
+                                reconciledConflictCount = applied.reconciledConflictCount,
+                                remainingConflictCount = applied.remainingConflictCount,
+                                newPullCursorSyncSeq = applied.newPullCursorSyncSeq,
+                                message = msg
+                            )
+                        )
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
 
     private sealed interface ParentDependencyState {

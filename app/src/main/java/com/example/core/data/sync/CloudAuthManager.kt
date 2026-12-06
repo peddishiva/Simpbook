@@ -1,6 +1,7 @@
 package com.example.core.data.sync
 
 import com.example.core.data.local.SimpbookDao
+import com.example.core.data.local.SimpbookPullPersistenceDao
 import com.example.core.data.local.SimpbookSyncPersistenceDao
 import com.example.core.data.local.SyncMetadataEntity
 import com.shivapeddi.simpbook.core.domain.sync.CloudAuthError
@@ -29,7 +30,8 @@ import kotlinx.coroutines.sync.withLock
  */
 class RoomSyncMetadataStore(
     private val dao: SimpbookDao,
-    private val syncPersistenceDao: SimpbookSyncPersistenceDao? = null
+    private val syncPersistenceDao: SimpbookSyncPersistenceDao? = null,
+    private val pullPersistenceDao: SimpbookPullPersistenceDao? = null
 ) : SyncMetadataStore {
 
     private suspend fun ensureRowExists() {
@@ -88,6 +90,14 @@ class RoomSyncMetadataStore(
     override suspend fun recordLastPushEpochMs(pushEpochMs: Long) {
         ensureRowExists()
         syncPersistenceDao?.updateLastPushEpochMs(pushEpochMs)
+    }
+
+    override suspend fun recordLastPullSyncCursor(lastPullSyncSeq: Long, pullEpochMs: Long) {
+        ensureRowExists()
+        pullPersistenceDao?.updatePullSyncCursor(
+            lastPullSyncSeq = lastPullSyncSeq,
+            pullEpochMs = pullEpochMs
+        )
     }
 }
 

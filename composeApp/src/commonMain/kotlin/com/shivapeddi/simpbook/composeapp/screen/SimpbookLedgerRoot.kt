@@ -82,6 +82,7 @@ import com.shivapeddi.simpbook.composeapp.design.SimpbookIcons
 import com.shivapeddi.simpbook.composeapp.ledger.FeedbackBannerUi
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerAccountType
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerCallbacks
+import com.shivapeddi.simpbook.composeapp.ledger.LedgerCloudSyncState
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerLanguage
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerOverlayUi
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerScreenUiState
@@ -185,6 +186,7 @@ fun SimpbookLedgerRoot(
                 currentPageIndex = pagerState.currentPage,
                 totalPages = uiState.pages.size,
                 pendingSyncCount = uiState.pendingSyncCount,
+                cloudSyncState = uiState.cloudSyncState,
                 onOpenIndex = { callbacks.onOpenOverlay(LedgerOverlayUi.AccountDirectory) },
                 onSelectLanguage = callbacks.onSelectLanguage,
                 onOpenSync = { callbacks.onOpenOverlay(LedgerOverlayUi.SyncQueue) },
@@ -235,9 +237,9 @@ fun SimpbookLedgerRoot(
                     .fillMaxSize()
                     .widthIn(max = 680.dp)
             ) {
-                // Smooth Success / Clarification / Error Feedback Banner
+                // Smooth Success / Clarification / Error Feedback Banner (shown on main canvas when no modal is open)
                 AnimatedVisibility(
-                    visible = uiState.feedbackBanner != null,
+                    visible = uiState.activeOverlay == LedgerOverlayUi.None && uiState.feedbackBanner != null,
                     enter = expandVertically() + fadeIn(),
                     exit = shrinkVertically() + fadeOut()
                 ) {
@@ -245,10 +247,12 @@ fun SimpbookLedgerRoot(
                         MinimalFeedbackBanner(
                             banner = banner,
                             onDismiss = callbacks.onDismissBanner,
-                            modifier = Modifier.padding(
-                                horizontal = horizontalPagePadding,
-                                vertical = 6.dp
-                            )
+                            modifier = Modifier
+                                .padding(
+                                    horizontal = horizontalPagePadding,
+                                    vertical = 6.dp
+                                )
+                                .testTag("assistant_feedback_banner")
                         )
                     }
                 }
@@ -355,6 +359,8 @@ fun SimpbookLedgerRoot(
                 prefilledName = overlay.prefilledName,
                 prefilledType = overlay.prefilledType,
                 language = uiState.language,
+                feedbackBanner = uiState.feedbackBanner,
+                onDismissFeedback = callbacks.onDismissBanner,
                 onCreateAccount = callbacks.onCreateAccount,
                 onDismiss = callbacks.onCloseOverlay
             )
@@ -367,6 +373,8 @@ fun SimpbookLedgerRoot(
                     account = targetAccount,
                     initialType = overlay.defaultType,
                     language = uiState.language,
+                    feedbackBanner = uiState.feedbackBanner,
+                    onDismissFeedback = callbacks.onDismissBanner,
                     onConfirmSave = { type, amountPaise, description, isYesterday ->
                         callbacks.onConfirmManualTransaction(
                             targetAccount.id,
@@ -386,6 +394,8 @@ fun SimpbookLedgerRoot(
                 proposal = overlay.proposal,
                 pages = uiState.pages,
                 language = uiState.language,
+                feedbackBanner = uiState.feedbackBanner,
+                onDismissFeedback = callbacks.onDismissBanner,
                 onConfirmSave = callbacks.onConfirmVoiceProposal,
                 onDismiss = callbacks.onCloseOverlay
             )
@@ -398,6 +408,8 @@ fun SimpbookLedgerRoot(
                     account = targetAccount,
                     originalTransaction = overlay.transaction,
                     language = uiState.language,
+                    feedbackBanner = uiState.feedbackBanner,
+                    onDismissFeedback = callbacks.onDismissBanner,
                     onSubmitCorrection = callbacks.onSubmitCorrection,
                     onDismiss = callbacks.onCloseOverlay
                 )
@@ -416,6 +428,10 @@ fun SimpbookLedgerRoot(
         LedgerOverlayUi.SyncQueue -> {
             SyncQueueOverlay(
                 syncQueue = uiState.syncQueue,
+                cloudSyncState = uiState.cloudSyncState,
+                isSyncing = uiState.isSyncing,
+                feedbackBanner = uiState.feedbackBanner,
+                onDismissFeedback = callbacks.onDismissBanner,
                 onSyncNowClick = callbacks.onTriggerSyncNow,
                 onDismiss = callbacks.onCloseOverlay
             )
@@ -427,6 +443,8 @@ fun SimpbookLedgerRoot(
                 isPinEnabled = uiState.isPinEnabled,
                 isVoiceResponseEnabled = uiState.isVoiceResponseEnabled,
                 canLoadDevDemoData = uiState.isDebugBuild && uiState.pages.isEmpty(),
+                feedbackBanner = uiState.feedbackBanner,
+                onDismissFeedback = callbacks.onDismissBanner,
                 onLoadDevDemoData = callbacks.onLoadDevDemoData,
                 onSaveSettings = callbacks.onSaveMerchantSettings,
                 onDisablePin = callbacks.onDisablePin,
@@ -459,6 +477,7 @@ private fun MinimalLedgerTopBar(
     currentPageIndex: Int,
     totalPages: Int,
     pendingSyncCount: Int,
+    cloudSyncState: LedgerCloudSyncState = LedgerCloudSyncState.PENDING,
     onOpenIndex: () -> Unit,
     onSelectLanguage: (LedgerLanguage) -> Unit,
     onOpenSync: () -> Unit,
@@ -555,6 +574,19 @@ private fun MinimalLedgerTopBar(
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Box {
+                    val syncIconTint = when (cloudSyncState) {
+                        LedgerCloudSyncState.SYNCED -> colors.paymentInk
+                        LedgerCloudSyncState.FAILED -> colors.creditInk
+                        LedgerCloudSyncState.CONFLICT,
+                        LedgerCloudSyncState.SYNCING -> colors.warningInk
+                        LedgerCloudSyncState.OFFLINE -> colors.inkTertiary
+                        LedgerCloudSyncState.PENDING ->
+                            if (pendingSyncCount > 0) colors.warningInk else colors.inkSecondary
+                    }
+                    val showAttentionDot = pendingSyncCount > 0 ||
+                        cloudSyncState == LedgerCloudSyncState.CONFLICT ||
+                        cloudSyncState == LedgerCloudSyncState.FAILED ||
+                        cloudSyncState == LedgerCloudSyncState.OFFLINE
                     IconButton(
                         onClick = onOpenSync,
                         modifier = Modifier
@@ -563,19 +595,19 @@ private fun MinimalLedgerTopBar(
                     ) {
                         Icon(
                             imageVector = SimpbookIcons.CloudSync,
-                            contentDescription = "Offline sync ($pendingSyncCount pending)",
-                            tint = if (pendingSyncCount > 0) colors.warningInk else colors.inkSecondary,
+                            contentDescription = "Cloud sync status: ${cloudSyncState.label} ($pendingSyncCount pending)",
+                            tint = syncIconTint,
                             modifier = Modifier.size(19.dp)
                         )
                     }
-                    if (pendingSyncCount > 0) {
+                    if (showAttentionDot) {
                         Box(
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
                                 .padding(top = 8.dp, end = 7.dp)
                                 .size(7.dp)
                                 .clip(CircleShape)
-                                .background(colors.warningInk)
+                                .background(syncIconTint)
                         )
                     }
                 }
@@ -618,7 +650,7 @@ private fun MinimalLedgerTopBar(
 }
 
 @Composable
-private fun MinimalFeedbackBanner(
+internal fun MinimalFeedbackBanner(
     banner: FeedbackBannerUi,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
@@ -632,9 +664,7 @@ private fun MinimalFeedbackBanner(
         color = bg,
         shape = RoundedCornerShape(14.dp),
         border = BorderStroke(1.dp, border),
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("assistant_feedback_banner")
+        modifier = modifier.fillMaxWidth()
     ) {
         Row(
             modifier = Modifier

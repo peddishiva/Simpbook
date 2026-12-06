@@ -9,7 +9,11 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
+import com.shivapeddi.simpbook.core.domain.sync.RemotePullResult
+import com.shivapeddi.simpbook.core.domain.sync.SyncMetadata
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 
 @Dao
 interface SimpbookDao {
@@ -413,6 +417,128 @@ interface SimpbookSyncPersistenceDao {
     }
 }
 
+/**
+ * Outcome summary returned after atomically persisting a cloud pull snapshot into Room v3.
+ */
+data class PullApplyOutcome(
+    val appliedAccountCount: Int,
+    val appliedTransactionCount: Int,
+    val appliedAuditLogCount: Int,
+    val reconciledConflictCount: Int,
+    val remainingConflictCount: Int,
+    val newPullCursorSyncSeq: Long
+)
+
+/**
+ * Contract for atomic Room pull-snapshot persistence & `40901` correction reconciliation.
+ * Implemented by Room [SimpbookPullPersistenceDao] with `@Transaction` rollback protection.
+ */
+interface PullPersistenceCoordinator {
+    fun observeSyncMetadata(): Flow<SyncMetadata> = flowOf(SyncMetadata())
+    suspend fun getLastPullSyncSeq(): Long
+    suspend fun applyPullSnapshotTransactional(snapshot: RemotePullResult.Success): PullApplyOutcome
+}
+
+/**
+ * Dedicated Room DAO for Phase 3B-3 atomic pull synchronization and conflict reconciliation.
+ *
+ * Preserves Room Schema Version 3 cleanly with zero migrations and strict rollback atomicity:
+ * if any parent check, ownership check, or constraint fails inside [applyPullSnapshotTransactional],
+ * all inserts, updates, reconciliations, and `sync_metadata.lastPullSyncSeq` roll back together.
+ */
+@Dao
+interface SimpbookPullPersistenceDao : PullPersistenceCoordinator {
+
+    @Query("SELECT * FROM sync_metadata WHERE id = 1 LIMIT 1")
+    suspend fun getSyncMetadata(): SyncMetadataEntity?
+
+    @Query("SELECT * FROM sync_metadata WHERE id = 1 LIMIT 1")
+    fun observeSyncMetadataEntity(): Flow<SyncMetadataEntity?>
+
+    override fun observeSyncMetadata(): Flow<SyncMetadata> =
+        observeSyncMetadataEntity().map { it?.toDomain() ?: SyncMetadata() }
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertSyncMetadataIfAbsent(metadata: SyncMetadataEntity)
+
+    @Query(
+        """
+        UPDATE sync_metadata
+        SET lastPullSyncSeq = CASE
+                WHEN :lastPullSyncSeq > lastPullSyncSeq THEN :lastPullSyncSeq
+                ELSE lastPullSyncSeq
+            END,
+            lastPullEpochMs = :pullEpochMs
+        WHERE id = 1
+        """
+    )
+    suspend fun updatePullSyncCursor(lastPullSyncSeq: Long, pullEpochMs: Long)
+
+    @Query("SELECT * FROM ledger_accounts ORDER BY pageNumber ASC")
+    suspend fun getAllAccounts(): List<AccountEntity>
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertAccount(account: AccountEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAccount(account: AccountEntity)
+
+    @Query("UPDATE ledger_accounts SET pageNumber = :pageNumber WHERE id = :accountId")
+    suspend fun updateAccountPageNumber(accountId: String, pageNumber: Int)
+
+    @Query("SELECT * FROM ledger_transactions ORDER BY createdAtEpochMs ASC, id ASC")
+    suspend fun getAllTransactions(): List<TransactionEntity>
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertTransaction(transaction: TransactionEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertTransaction(transaction: TransactionEntity)
+
+    @Query("DELETE FROM ledger_transactions WHERE id = :transactionId")
+    suspend fun deleteSupersededConflictTransaction(transactionId: String)
+
+    @Query("SELECT * FROM audit_logs")
+    suspend fun getAllAuditLogs(): List<AuditLogEntity>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertAuditLogIfAbsent(auditLog: AuditLogEntity)
+
+    @Query("UPDATE audit_logs SET serverSyncSeq = :serverSyncSeq WHERE id = :auditLogId")
+    suspend fun updateAuditLogSyncSeq(auditLogId: String, serverSyncSeq: Long)
+
+    @Query("SELECT * FROM sync_queue")
+    suspend fun getAllSyncQueueEntries(): List<SyncQueueEntity>
+
+    @Query(
+        """
+        UPDATE sync_queue
+        SET status = :status,
+            lastAttemptEpochMs = :lastAttemptEpochMs,
+            lastError = :lastError,
+            serverReceiptId = COALESCE(:serverReceiptId, serverReceiptId)
+        WHERE id = :id
+        """
+    )
+    suspend fun updateSyncQueueReconciliation(
+        id: String,
+        status: String,
+        lastAttemptEpochMs: Long,
+        lastError: String?,
+        serverReceiptId: String?
+    )
+
+    override suspend fun getLastPullSyncSeq(): Long {
+        insertSyncMetadataIfAbsent(SyncMetadataEntity(id = SyncMetadataEntity.SINGLETON_ID))
+        return getSyncMetadata()?.lastPullSyncSeq ?: 0L
+    }
+
+    @Transaction
+    override suspend fun applyPullSnapshotTransactional(
+        snapshot: RemotePullResult.Success
+    ): PullApplyOutcome = PullSnapshotApplier.apply(this, snapshot)
+}
+
 @Database(
     entities = [
         AccountEntity::class,
@@ -427,6 +553,7 @@ interface SimpbookSyncPersistenceDao {
 abstract class SimpbookDatabase : RoomDatabase() {
     abstract fun simpbookDao(): SimpbookDao
     abstract fun syncPersistenceDao(): SimpbookSyncPersistenceDao
+    abstract fun pullPersistenceDao(): SimpbookPullPersistenceDao
 
     companion object {
         const val DATABASE_NAME = "simpbook_bahi_khata.db"

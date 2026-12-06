@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -130,195 +132,294 @@ fun CustomerLedgerPage(
             .fillMaxSize()
             .testTag("customer_ledger_page_${page.pageNumber}")
     ) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            // ── 1. CUSTOMER LEDGER HEADER ──
-            CustomerPageHeader(
-                page = page,
-                language = language,
-                onViewAuditHistory = onViewAuditHistory
-            )
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            // In landscape or compact heights, scroll the header/search/actions with the ledger
+            // entries so the transaction list is never squeezed to zero height.
+            val isCompactHeight = maxHeight < 420.dp
 
-            HorizontalDivider(
-                thickness = 1.dp,
-                color = colors.ruleHairline,
-                modifier = Modifier.padding(horizontal = 20.dp)
-            )
+            Column(modifier = Modifier.fillMaxSize()) {
+                if (!isCompactHeight) {
+                    LedgerHeaderChrome(
+                        page = page,
+                        language = language,
+                        searchQuery = searchQuery,
+                        matchCount = filteredTransactions.size,
+                        defaultCreditType = defaultCreditType,
+                        defaultPaymentType = defaultPaymentType,
+                        onSearchQueryChange = onSearchQueryChange,
+                        onSearchFocusChange = onSearchFocusChange,
+                        onAddManualEntry = onAddManualEntry,
+                        onViewAuditHistory = onViewAuditHistory
+                    )
+                }
 
-            // ── 2. PERSISTENT PER-CUSTOMER SEARCH BAR ──
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 12.dp)
-            ) {
-                LedgerSearchBar(
-                    query = searchQuery,
-                    placeholder = LedgerStrings.searchPlaceholder(language),
-                    matchCount = filteredTransactions.size,
-                    totalCount = page.transactions.size,
-                    accountId = page.id,
-                    onQueryChange = onSearchQueryChange,
-                    onFocusChange = onSearchFocusChange
-                )
-            }
-
-            // ── 3. SUBTLE QUICK MANUAL ACTION STRIP (+ Credit / + Payment) ──
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                QuickLedgerActionPill(
-                    label = LedgerStrings.transactionTypeLabel(defaultCreditType, language),
-                    accentColor = colors.creditInk,
-                    softBg = colors.creditSoftBg,
-                    borderColor = colors.creditBorder,
-                    isCredit = true,
-                    onClick = { onAddManualEntry(defaultCreditType) },
+                // ── REVERSE CHRONOLOGICAL RULED TRANSACTION LIST (NEWEST FIRST) ──
+                Box(
                     modifier = Modifier
                         .weight(1f)
-                        .testTag("manual_udhaar_button")
-                )
-                QuickLedgerActionPill(
-                    label = LedgerStrings.transactionTypeLabel(defaultPaymentType, language),
-                    accentColor = colors.paymentInk,
-                    softBg = colors.paymentSoftBg,
-                    borderColor = colors.paymentBorder,
-                    isCredit = false,
-                    onClick = { onAddManualEntry(defaultPaymentType) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("manual_jama_button")
-                )
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            // ── 4. RULED COLUMN HEADER ──
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = when (language) {
-                        LedgerLanguage.ENGLISH -> "DATE"
-                        LedgerLanguage.HINDI -> "तारीख"
-                        LedgerLanguage.TELUGU -> "తేదీ"
-                    },
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        color = colors.inkTertiary,
-                        letterSpacing = 0.8.sp
-                    ),
-                    modifier = Modifier.width(86.dp)
-                )
-                Text(
-                    text = when (language) {
-                        LedgerLanguage.ENGLISH -> "AMOUNT & PARTICULARS"
-                        LedgerLanguage.HINDI -> "राशि और विवरण"
-                        LedgerLanguage.TELUGU -> "మొత్తం & వివరాలు"
-                    },
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        color = colors.inkTertiary,
-                        letterSpacing = 0.8.sp
-                    ),
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            HorizontalDivider(
-                thickness = 1.25.dp,
-                color = colors.recordDivider,
-                modifier = Modifier.padding(horizontal = 20.dp)
-            )
-
-            // ── 5. REVERSE CHRONOLOGICAL RULED TRANSACTION LIST (NEWEST FIRST) ──
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .drawBehind {
-                        // Subtle digital ruled notebook lines in empty tail space beneath records
-                        val spacingPx = 54.dp.toPx()
-                        var y = spacingPx
-                        val padPx = 20.dp.toPx()
-                        while (y < size.height) {
-                            drawLine(
-                                color = colors.ruleHairline.copy(alpha = 0.5f),
-                                start = Offset(padPx, y),
-                                end = Offset(size.width - padPx, y),
-                                strokeWidth = 0.75.dp.toPx()
-                            )
-                            y += spacingPx
+                        .fillMaxWidth()
+                        .drawBehind {
+                            // Subtle digital ruled notebook lines in empty tail space beneath records
+                            val spacingPx = 54.dp.toPx()
+                            var y = spacingPx
+                            val padPx = 20.dp.toPx()
+                            while (y < size.height) {
+                                drawLine(
+                                    color = colors.ruleHairline.copy(alpha = 0.5f),
+                                    start = Offset(padPx, y),
+                                    end = Offset(size.width - padPx, y),
+                                    strokeWidth = 0.75.dp.toPx()
+                                )
+                                y += spacingPx
+                            }
                         }
-                    }
-            ) {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .testTag("ledger_transactions_list_${page.id}"),
-                    contentPadding = PaddingValues(bottom = 24.dp)
                 ) {
-                    if (page.transactions.isEmpty()) {
-                        if (searchQuery.isBlank() && page.openingBalancePaise > 0L) {
-                            item(key = "opening_balance_${page.id}") {
-                                RuledOpeningBalanceLine(
-                                    date = page.formattedCreatedDate,
-                                    formattedAmount = page.formattedOpeningBalance,
-                                    label = LedgerStrings.openingBalanceLabel(language)
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("ledger_transactions_list_${page.id}"),
+                        contentPadding = PaddingValues(bottom = 24.dp)
+                    ) {
+                        if (isCompactHeight) {
+                            item(key = "compact_header_${page.id}") {
+                                LedgerHeaderChrome(
+                                    page = page,
+                                    language = language,
+                                    searchQuery = searchQuery,
+                                    matchCount = filteredTransactions.size,
+                                    defaultCreditType = defaultCreditType,
+                                    defaultPaymentType = defaultPaymentType,
+                                    onSearchQueryChange = onSearchQueryChange,
+                                    onSearchFocusChange = onSearchFocusChange,
+                                    onAddManualEntry = onAddManualEntry,
+                                    onViewAuditHistory = onViewAuditHistory
                                 )
                             }
-                        }
-                        item(key = "empty_ledger_${page.id}") {
-                            EmptyLedgerPageState(
-                                accountName = page.name,
-                                language = language,
-                                onTapVoice = onTapVoice,
-                                onTapManual = { onAddManualEntry(defaultCreditType) }
-                            )
-                        }
-                    } else if (filteredTransactions.isEmpty()) {
-                        item(key = "empty_search_${page.id}") {
-                            EmptySearchResultsState(
-                                query = searchQuery,
-                                language = language,
-                                onClearSearch = { onSearchQueryChange("") }
-                            )
-                        }
-                    } else {
-                        items(
-                            items = filteredTransactions,
-                            key = { it.id }
-                        ) { record ->
-                            val isExpanded = expandedTransactionId == record.id
-                            ExpandableTransactionRow(
-                                record = record,
-                                isExpanded = isExpanded,
-                                searchQuery = searchQuery,
-                                language = language,
-                                onToggleExpand = {
-                                    expandedTransactionId = if (isExpanded) null else record.id
-                                },
-                                onCorrectClick = { onCorrectTransaction(record) }
-                            )
                         }
 
-                        // Historical opening balance appears beneath the oldest record in reverse-chronological order
-                        if (searchQuery.isBlank() && page.openingBalancePaise > 0L) {
-                            item(key = "opening_balance_${page.id}") {
-                                RuledOpeningBalanceLine(
-                                    date = page.formattedCreatedDate,
-                                    formattedAmount = page.formattedOpeningBalance,
-                                    label = LedgerStrings.openingBalanceLabel(language)
-                                )
-                            }
-                        }
+                        ledgerTransactionItems(
+                            page = page,
+                            filteredTransactions = filteredTransactions,
+                            expandedTransactionId = expandedTransactionId,
+                            searchQuery = searchQuery,
+                            language = language,
+                            defaultCreditType = defaultCreditType,
+                            onSearchQueryChange = onSearchQueryChange,
+                            onToggleExpand = { recordId ->
+                                expandedTransactionId = if (expandedTransactionId == recordId) null else recordId
+                            },
+                            onCorrectTransaction = onCorrectTransaction,
+                            onTapVoice = onTapVoice,
+                            onAddManualEntry = onAddManualEntry
+                        )
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun LedgerHeaderChrome(
+    page: LedgerAccountPageUi,
+    language: LedgerLanguage,
+    searchQuery: String,
+    matchCount: Int,
+    defaultCreditType: LedgerTransactionType,
+    defaultPaymentType: LedgerTransactionType,
+    onSearchQueryChange: (String) -> Unit,
+    onSearchFocusChange: (Boolean) -> Unit,
+    onAddManualEntry: (LedgerTransactionType) -> Unit,
+    onViewAuditHistory: () -> Unit
+) {
+    val colors = SimpbookDesign.colors
+    CustomerPageHeader(
+        page = page,
+        language = language,
+        onViewAuditHistory = onViewAuditHistory
+    )
+
+    HorizontalDivider(
+        thickness = 1.dp,
+        color = colors.ruleHairline,
+        modifier = Modifier.padding(horizontal = 20.dp)
+    )
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 12.dp)
+    ) {
+        LedgerSearchBar(
+            query = searchQuery,
+            placeholder = LedgerStrings.searchPlaceholder(language),
+            matchCount = matchCount,
+            totalCount = page.transactions.size,
+            accountId = page.id,
+            onQueryChange = onSearchQueryChange,
+            onFocusChange = onSearchFocusChange
+        )
+    }
+
+    QuickActionStrip(
+        defaultCreditType = defaultCreditType,
+        defaultPaymentType = defaultPaymentType,
+        language = language,
+        onAddManualEntry = onAddManualEntry
+    )
+
+    Spacer(modifier = Modifier.height(12.dp))
+
+    RuledColumnHeader(language = language)
+
+    HorizontalDivider(
+        thickness = 1.25.dp,
+        color = colors.recordDivider,
+        modifier = Modifier.padding(horizontal = 20.dp)
+    )
+}
+
+private fun LazyListScope.ledgerTransactionItems(
+    page: LedgerAccountPageUi,
+    filteredTransactions: List<TransactionRecordUi>,
+    expandedTransactionId: String?,
+    searchQuery: String,
+    language: LedgerLanguage,
+    defaultCreditType: LedgerTransactionType,
+    onSearchQueryChange: (String) -> Unit,
+    onToggleExpand: (String) -> Unit,
+    onCorrectTransaction: (TransactionRecordUi) -> Unit,
+    onTapVoice: () -> Unit,
+    onAddManualEntry: (LedgerTransactionType) -> Unit
+) {
+    if (page.transactions.isEmpty()) {
+        if (searchQuery.isBlank() && page.openingBalancePaise > 0L) {
+            item(key = "opening_balance_${page.id}") {
+                RuledOpeningBalanceLine(
+                    date = page.formattedCreatedDate,
+                    formattedAmount = page.formattedOpeningBalance,
+                    label = LedgerStrings.openingBalanceLabel(language)
+                )
+            }
+        }
+        item(key = "empty_ledger_${page.id}") {
+            EmptyLedgerPageState(
+                accountName = page.name,
+                language = language,
+                onTapVoice = onTapVoice,
+                onTapManual = { onAddManualEntry(defaultCreditType) }
+            )
+        }
+    } else if (filteredTransactions.isEmpty()) {
+        item(key = "empty_search_${page.id}") {
+            EmptySearchResultsState(
+                query = searchQuery,
+                language = language,
+                onClearSearch = { onSearchQueryChange("") }
+            )
+        }
+    } else {
+        items(
+            items = filteredTransactions,
+            key = { it.id }
+        ) { record ->
+            val isExpanded = expandedTransactionId == record.id
+            ExpandableTransactionRow(
+                record = record,
+                isExpanded = isExpanded,
+                searchQuery = searchQuery,
+                language = language,
+                onToggleExpand = { onToggleExpand(record.id) },
+                onCorrectClick = { onCorrectTransaction(record) }
+            )
+        }
+
+        // Historical opening balance appears beneath the oldest record in reverse-chronological order
+        if (searchQuery.isBlank() && page.openingBalancePaise > 0L) {
+            item(key = "opening_balance_${page.id}") {
+                RuledOpeningBalanceLine(
+                    date = page.formattedCreatedDate,
+                    formattedAmount = page.formattedOpeningBalance,
+                    label = LedgerStrings.openingBalanceLabel(language)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickActionStrip(
+    defaultCreditType: LedgerTransactionType,
+    defaultPaymentType: LedgerTransactionType,
+    language: LedgerLanguage,
+    onAddManualEntry: (LedgerTransactionType) -> Unit
+) {
+    val colors = SimpbookDesign.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        QuickLedgerActionPill(
+            label = LedgerStrings.transactionTypeLabel(defaultCreditType, language),
+            accentColor = colors.creditInk,
+            softBg = colors.creditSoftBg,
+            borderColor = colors.creditBorder,
+            isCredit = true,
+            onClick = { onAddManualEntry(defaultCreditType) },
+            modifier = Modifier
+                .weight(1f)
+                .testTag("manual_udhaar_button")
+        )
+        QuickLedgerActionPill(
+            label = LedgerStrings.transactionTypeLabel(defaultPaymentType, language),
+            accentColor = colors.paymentInk,
+            softBg = colors.paymentSoftBg,
+            borderColor = colors.paymentBorder,
+            isCredit = false,
+            onClick = { onAddManualEntry(defaultPaymentType) },
+            modifier = Modifier
+                .weight(1f)
+                .testTag("manual_jama_button")
+        )
+    }
+}
+
+@Composable
+private fun RuledColumnHeader(language: LedgerLanguage) {
+    val colors = SimpbookDesign.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = when (language) {
+                LedgerLanguage.ENGLISH -> "DATE"
+                LedgerLanguage.HINDI -> "तारीख"
+                LedgerLanguage.TELUGU -> "తేదీ"
+            },
+            style = MaterialTheme.typography.labelSmall.copy(
+                color = colors.inkTertiary,
+                letterSpacing = 0.8.sp
+            ),
+            modifier = Modifier.width(86.dp)
+        )
+        Text(
+            text = when (language) {
+                LedgerLanguage.ENGLISH -> "AMOUNT & PARTICULARS"
+                LedgerLanguage.HINDI -> "राशि और विवरण"
+                LedgerLanguage.TELUGU -> "మొత్తం & వివరాలు"
+            },
+            style = MaterialTheme.typography.labelSmall.copy(
+                color = colors.inkTertiary,
+                letterSpacing = 0.8.sp
+            ),
+            modifier = Modifier.weight(1f)
+        )
     }
 }
 
@@ -451,6 +552,18 @@ private fun CustomerPageHeader(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (page.requiresReconciliation) {
+                    Text(
+                        text = "Sync Conflict · Pull to Reconcile",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = colors.warningInk,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("account_conflict_status_badge")
+                    )
+                }
             }
         }
 

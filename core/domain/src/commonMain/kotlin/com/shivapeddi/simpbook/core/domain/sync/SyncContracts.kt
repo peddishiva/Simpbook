@@ -1,6 +1,8 @@
 package com.shivapeddi.simpbook.core.domain.sync
 
+import com.shivapeddi.simpbook.core.domain.model.AccountType
 import com.shivapeddi.simpbook.core.domain.model.SyncStatus
+import com.shivapeddi.simpbook.core.domain.model.TransactionType
 
 /**
  * Trigger mode controlling whether automatic exponential backoff and the 20-attempt
@@ -195,14 +197,16 @@ object SyncConflictDetailCodec {
 
     /**
      * Extracts a winning correction identifier from a PostgreSQL `DETAIL` string (for example
-     * `winning_correction_id=tx_corr_99` or `existing_correction_id=tx_corr_99`).
+     * `winning_correction_id=tx_corr_99`, `existing_correction_id=tx_corr_99`, or the bare
+     * correction ID token emitted directly by Phase 3A `rpc_sync_record_correction`).
      */
     fun extractWinningCorrectionId(rawDetail: String?): String? {
         val text = rawDetail?.trim().orEmpty()
         if (text.isEmpty()) return null
         val regex = Regex("""(?:winning_correction_id|existing_correction_id|correction_id)\s*=\s*([^\s,;|]+)""", RegexOption.IGNORE_CASE)
         val match = regex.find(text)?.groupValues?.getOrNull(1)?.trim()
-        return match?.takeIf { it.isNotEmpty() }
+        if (!match.isNullOrEmpty()) return match
+        return if (!text.contains(' ') && !text.contains('=') && !text.contains('|')) text else null
     }
 
     private fun sanitizeSegment(raw: String): String =
@@ -386,4 +390,140 @@ data class SyncBatchSummary(
             failedRetryableCount == 0 &&
             conflictCount == 0 &&
             remainingPendingCount == 0
+}
+
+/**
+ * Authoritative ledger account delta downloaded via `public.rpc_pull_accounts`.
+ * Note: `phoneNumber` is intentionally absent from cloud tables and is never fabricated here.
+ */
+data class PulledCloudAccount(
+    val id: String,
+    val idempotencyKey: String,
+    val pageNumber: Int,
+    val name: String,
+    val accountType: AccountType,
+    val openingBalancePaise: Long,
+    val villageOrNotes: String,
+    val createdAtEpochMs: Long,
+    val updatedAtEpochMs: Long,
+    val syncSeq: Long,
+    val serverReceiptId: String,
+    val upperBoundSeq: Long,
+    val merchantId: String? = null
+)
+
+/**
+ * Authoritative financial transaction delta downloaded via `public.rpc_pull_transactions`.
+ * Note: `voiceTranscript` is intentionally absent from cloud tables and is preserved locally.
+ */
+data class PulledCloudTransaction(
+    val id: String,
+    val accountId: String,
+    val idempotencyKey: String,
+    val type: TransactionType,
+    val amountPaise: Long,
+    val itemDescription: String,
+    val transactionDateEpochMs: Long,
+    val createdAtEpochMs: Long,
+    val isBackdated: Boolean,
+    val correctsTransactionId: String?,
+    val correctionReason: String?,
+    val isReversedByCorrection: Boolean,
+    val syncSeq: Long,
+    val serverReceiptId: String,
+    val upperBoundSeq: Long,
+    val merchantId: String? = null
+)
+
+/**
+ * Append-only audit log record downloaded via `public.rpc_pull_audit_logs`.
+ */
+data class PulledCloudAuditLog(
+    val id: String,
+    val accountId: String,
+    val transactionId: String,
+    val actionType: String,
+    val summary: String,
+    val previousAmountPaise: Long?,
+    val newAmountPaise: Long,
+    val timestampEpochMs: Long,
+    val syncSeq: Long,
+    val upperBoundSeq: Long,
+    val merchantId: String? = null
+)
+
+/**
+ * Result returned by [RemotePullGateway.pullUpdates] after paginated fetch against the
+ * authenticated merchant's Supabase snapshot.
+ */
+sealed interface RemotePullResult {
+    data class Success(
+        val expectedMerchantId: String,
+        val accounts: List<PulledCloudAccount>,
+        val transactions: List<PulledCloudTransaction>,
+        val auditLogs: List<PulledCloudAuditLog>,
+        val nextCursorSyncSeq: Long,
+        val upperBoundSyncSeq: Long,
+        val fetchedAtEpochMs: Long
+    ) : RemotePullResult
+
+    data class BackendNotConfigured(
+        val reason: String = "Cloud pull sync backend is not configured. Ledger records remain safely saved locally."
+    ) : RemotePullResult
+
+    data class Offline(
+        val reason: String = "Device is offline. Cloud pull will run when connectivity returns."
+    ) : RemotePullResult
+
+    data class RetryableFailure(
+        val reason: SyncFailureReason,
+        val message: String
+    ) : RemotePullResult
+
+    data class OwnershipBlocked(
+        val reason: String
+    ) : RemotePullResult
+}
+
+/**
+ * Gateway executing authenticated keyset-paginated cloud pull synchronization (`(sync_seq, id)`).
+ */
+interface RemotePullGateway {
+    val isConfigured: Boolean
+    suspend fun pullUpdates(afterSyncSeq: Long): RemotePullResult
+}
+
+/**
+ * Honest default pull gateway when cloud sync is unconfigured.
+ */
+class UnconfiguredRemotePullGateway(
+    private val reason: String = "Cloud pull sync backend is not configured. Ledger records remain safely saved locally on this device."
+) : RemotePullGateway {
+    override val isConfigured: Boolean = false
+
+    override suspend fun pullUpdates(afterSyncSeq: Long): RemotePullResult =
+        RemotePullResult.BackendNotConfigured(reason)
+}
+
+/**
+ * Structured outcome of pulling cloud deltas and reconciling local conflicts atomically in Room.
+ */
+data class SyncPullSummary(
+    val backendConfigured: Boolean,
+    val isOffline: Boolean,
+    val ownershipBlocked: Boolean = false,
+    val pulledAccountCount: Int = 0,
+    val pulledTransactionCount: Int = 0,
+    val pulledAuditLogCount: Int = 0,
+    val reconciledConflictCount: Int = 0,
+    val remainingConflictCount: Int = 0,
+    val newPullCursorSyncSeq: Long = 0L,
+    val lastFailureReason: SyncFailureReason? = null,
+    val message: String
+) {
+    val isSuccess: Boolean
+        get() = backendConfigured &&
+            !isOffline &&
+            !ownershipBlocked &&
+            lastFailureReason == null
 }

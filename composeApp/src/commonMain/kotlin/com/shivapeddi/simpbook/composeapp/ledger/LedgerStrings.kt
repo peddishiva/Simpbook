@@ -192,4 +192,28 @@ object LedgerStrings {
         LedgerLanguage.HINDI -> "दूसरे खाते के लिए बाएं या दाएं स्वाइप करें"
         LedgerLanguage.TELUGU -> "ఇతర ఖాతాల కోసం ఎడమ లేదా కుడికి స్వైప్ చేయండి"
     }
+
+    fun backdatedLabel(language: LedgerLanguage): String = when (language) {
+        LedgerLanguage.ENGLISH -> "Backdated"
+        LedgerLanguage.HINDI -> "पिछली तारीख"
+        LedgerLanguage.TELUGU -> "పాత తేదీ"
+    }
+
+    fun supersededByCorrectionLabel(language: LedgerLanguage): String = when (language) {
+        LedgerLanguage.ENGLISH -> "Superseded by Audit Correction"
+        LedgerLanguage.HINDI -> "सुधार द्वारा प्रतिस्थापित"
+        LedgerLanguage.TELUGU -> "సవరణ ద్వారా భర్తీ చేయబడింది"
+    }
+
+    fun auditCorrectionLabel(language: LedgerLanguage): String = when (language) {
+        LedgerLanguage.ENGLISH -> "Audit Correction"
+        LedgerLanguage.HINDI -> "ऑडिट सुधार"
+        LedgerLanguage.TELUGU -> "ఆడిట్ సవరణ"
+    }
+
+    fun correctionNoteLabel(reason: String, language: LedgerLanguage): String = when (language) {
+        LedgerLanguage.ENGLISH -> "Correction note: $reason"
+        LedgerLanguage.HINDI -> "सुधार कारण: $reason"
+        LedgerLanguage.TELUGU -> "సవరణ కారణం: $reason"
+    }
 }

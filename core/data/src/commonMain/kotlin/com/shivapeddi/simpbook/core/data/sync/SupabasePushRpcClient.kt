@@ -220,29 +220,11 @@ class SupabasePushRpcClient(
             )
         } catch (ce: CancellationException) {
             throw ce
-        } catch (e: HttpRequestTimeoutException) {
-            SupabasePushRpcOutcome.TransportFailure(
-                isTimeout = true,
-                isOffline = false,
-                message = e.message ?: "Push sync request timed out.",
-                cause = e
-            )
-        } catch (e: ConnectTimeoutException) {
-            SupabasePushRpcOutcome.TransportFailure(
-                isTimeout = true,
-                isOffline = false,
-                message = e.message ?: "Push sync connection timed out.",
-                cause = e
-            )
-        } catch (e: SocketTimeoutException) {
-            SupabasePushRpcOutcome.TransportFailure(
-                isTimeout = true,
-                isOffline = false,
-                message = e.message ?: "Push sync socket timed out.",
-                cause = e
-            )
         } catch (e: Exception) {
-            classifyTransportException(e)
+            classifySupabaseTransportException(
+                error = e,
+                defaultMessage = "Network failure during push synchronization."
+            )
         }
     }
 
@@ -336,37 +318,6 @@ class SupabasePushRpcClient(
         )
     }
 
-    private fun classifyTransportException(e: Exception): SupabasePushRpcOutcome.TransportFailure {
-        val chainNames = buildList {
-            var cursor: Throwable? = e
-            var depth = 0
-            while (cursor != null && depth < 6) {
-                add(cursor::class.simpleName.orEmpty().lowercase())
-                cursor = cursor.cause
-                depth++
-            }
-        }
-        val lowerMsg = e.message.orEmpty().lowercase()
-        val isTimeout = chainNames.any { it.contains("timeout") } || lowerMsg.contains("timed out")
-        val isOffline = !isTimeout && (
-            chainNames.any {
-                it.contains("unknownhost") ||
-                    it.contains("noroutetohost") ||
-                    it.contains("connectexception") ||
-                    it.contains("unresolvedaddress")
-            } ||
-                lowerMsg.contains("unable to resolve host") ||
-                lowerMsg.contains("network is unreachable") ||
-                lowerMsg.contains("failed to connect")
-            )
-        return SupabasePushRpcOutcome.TransportFailure(
-            isTimeout = isTimeout,
-            isOffline = isOffline,
-            message = e.message ?: "Network failure during push synchronization.",
-            cause = e
-        )
-    }
-
     @Serializable
     private data class SyncCreateAccountRequestDto(
         @SerialName("p_id") val id: String,
@@ -439,7 +390,8 @@ class SupabaseSyncClientBundle private constructor(
     private val httpClient: HttpClient,
     val authClient: CloudAuthProvider,
     val bootstrapClient: MerchantBootstrapProvider,
-    val pushRpcClient: SupabasePushRpcExecutor
+    val pushRpcClient: SupabasePushRpcExecutor,
+    val pullRpcClient: SupabasePullRpcExecutor
 ) {
     fun close() {
         httpClient.close()
@@ -468,8 +420,54 @@ class SupabaseSyncClientBundle private constructor(
                 httpClient = client,
                 authClient = SupabaseAuthClient(config = config, httpClient = client),
                 bootstrapClient = SupabaseMerchantBootstrapClient(config = config, httpClient = client),
-                pushRpcClient = SupabasePushRpcClient(config = config, httpClient = client)
+                pushRpcClient = SupabasePushRpcClient(config = config, httpClient = client),
+                pullRpcClient = SupabasePullRpcClient(config = config, httpClient = client)
             )
         }
     }
+}
+
+internal fun classifySupabaseTransportException(
+    error: Exception,
+    defaultMessage: String
+): SupabasePushRpcOutcome.TransportFailure {
+    if (error is HttpRequestTimeoutException ||
+        error is ConnectTimeoutException ||
+        error is SocketTimeoutException
+    ) {
+        return SupabasePushRpcOutcome.TransportFailure(
+            isTimeout = true,
+            isOffline = false,
+            message = error.message ?: "Sync request timed out.",
+            cause = error
+        )
+    }
+    val chainNames = buildList {
+        var cursor: Throwable? = error
+        var depth = 0
+        while (cursor != null && depth < 6) {
+            add(cursor::class.simpleName.orEmpty().lowercase())
+            cursor = cursor.cause
+            depth++
+        }
+    }
+    val lowerMsg = error.message.orEmpty().lowercase()
+    val isTimeout = chainNames.any { it.contains("timeout") } || lowerMsg.contains("timed out")
+    val isOffline = !isTimeout && (
+        chainNames.any {
+            it.contains("unknownhost") ||
+                it.contains("noroutetohost") ||
+                it.contains("connectexception") ||
+                it.contains("unresolvedaddress")
+        } ||
+            lowerMsg.contains("unable to resolve host") ||
+            lowerMsg.contains("network is unreachable") ||
+            lowerMsg.contains("failed to connect")
+        )
+    return SupabasePushRpcOutcome.TransportFailure(
+        isTimeout = isTimeout,
+        isOffline = isOffline,
+        message = error.message ?: defaultMessage,
+        cause = error
+    )
 }

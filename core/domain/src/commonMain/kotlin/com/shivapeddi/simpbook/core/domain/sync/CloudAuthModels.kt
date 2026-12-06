@@ -203,4 +203,5 @@ interface SyncMetadataStore {
     )
     suspend fun markSyncBlocked(reason: String?)
     suspend fun recordLastPushEpochMs(pushEpochMs: Long) {}
+    suspend fun recordLastPullSyncCursor(lastPullSyncSeq: Long, pullEpochMs: Long) {}
 }

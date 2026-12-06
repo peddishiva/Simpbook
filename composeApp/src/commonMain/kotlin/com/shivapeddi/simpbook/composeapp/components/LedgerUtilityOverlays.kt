@@ -19,9 +19,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -51,9 +53,11 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.shivapeddi.simpbook.composeapp.design.SimpbookDesign
 import com.shivapeddi.simpbook.composeapp.design.SimpbookIcons
+import com.shivapeddi.simpbook.composeapp.ledger.FeedbackBannerUi
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerAccountPageUi
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerAccountType
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerAuditLogUi
+import com.shivapeddi.simpbook.composeapp.ledger.LedgerCloudSyncState
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerLanguage
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerStrings
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerSyncItemUi
@@ -100,7 +104,9 @@ fun AccountDirectoryOverlay(
             border = BorderStroke(1.dp, colors.pageBorder),
             shadowElevation = 12.dp,
             modifier = Modifier
+                .widthIn(max = 560.dp)
                 .fillMaxWidth(0.93f)
+                .padding(vertical = 16.dp)
                 .heightIn(max = 640.dp)
                 .testTag("bahi_index_dialog")
         ) {
@@ -289,6 +295,8 @@ fun CreateAccountOverlay(
     prefilledName: String,
     prefilledType: LedgerAccountType,
     language: LedgerLanguage,
+    feedbackBanner: FeedbackBannerUi? = null,
+    onDismissFeedback: () -> Unit = {},
     onCreateAccount: (
         name: String,
         phone: String,
@@ -316,14 +324,25 @@ fun CreateAccountOverlay(
             border = BorderStroke(1.dp, colors.pageBorder),
             shadowElevation = 12.dp,
             modifier = Modifier
+                .widthIn(max = 560.dp)
                 .fillMaxWidth(0.93f)
+                .padding(vertical = 16.dp)
                 .testTag("create_account_dialog")
         ) {
-            Column(modifier = Modifier.padding(20.dp)) {
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp)
+            ) {
                 OverlayHeader(
                     title = "New Ledger Account",
                     subtitle = "Automatically assigns the next sequential page number.",
                     onClose = onDismiss
+                )
+
+                ModalFeedbackSection(
+                    feedbackBanner = feedbackBanner,
+                    onDismissFeedback = onDismissFeedback
                 )
 
                 Spacer(modifier = Modifier.height(14.dp))
@@ -453,7 +472,9 @@ fun AuditHistoryOverlay(
             border = BorderStroke(1.dp, colors.pageBorder),
             shadowElevation = 12.dp,
             modifier = Modifier
+                .widthIn(max = 560.dp)
                 .fillMaxWidth(0.93f)
+                .padding(vertical = 16.dp)
                 .heightIn(max = 560.dp)
         ) {
             Column(modifier = Modifier.padding(20.dp)) {
@@ -522,17 +543,48 @@ fun AuditHistoryOverlay(
 @Composable
 fun SyncQueueOverlay(
     syncQueue: List<LedgerSyncItemUi>,
+    cloudSyncState: LedgerCloudSyncState = LedgerCloudSyncState.PENDING,
+    isSyncing: Boolean = false,
+    feedbackBanner: FeedbackBannerUi? = null,
+    onDismissFeedback: () -> Unit = {},
     onSyncNowClick: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val colors = SimpbookDesign.colors
     val pendingOnlyCount = syncQueue.count { it.status == LedgerSyncStatus.PENDING }
+    val conflictCount = syncQueue.count { it.status == LedgerSyncStatus.CONFLICT }
     val failedCount = syncQueue.count { it.status == LedgerSyncStatus.FAILED }
     val syncedCount = syncQueue.count { it.status == LedgerSyncStatus.SYNCED }
-    val subtitleText = if (failedCount > 0) {
-        "$pendingOnlyCount pending · $failedCount retry · $syncedCount synced"
-    } else {
-        "$pendingOnlyCount pending · $syncedCount synced"
+    val subtitleText = buildList {
+        add("$pendingOnlyCount pending")
+        if (conflictCount > 0) add("$conflictCount conflict")
+        if (failedCount > 0) add("$failedCount retry")
+        add("$syncedCount synced")
+    }.joinToString(" · ")
+
+    val overallBg = when (cloudSyncState) {
+        LedgerCloudSyncState.SYNCED -> colors.paymentSoftBg
+        LedgerCloudSyncState.FAILED -> colors.creditSoftBg
+        LedgerCloudSyncState.CONFLICT,
+        LedgerCloudSyncState.PENDING,
+        LedgerCloudSyncState.SYNCING -> colors.warningSoftBg
+        LedgerCloudSyncState.OFFLINE -> colors.searchFieldSurface
+    }
+    val overallBorder = when (cloudSyncState) {
+        LedgerCloudSyncState.SYNCED -> colors.paymentBorder
+        LedgerCloudSyncState.FAILED -> colors.creditBorder
+        LedgerCloudSyncState.CONFLICT,
+        LedgerCloudSyncState.PENDING,
+        LedgerCloudSyncState.SYNCING -> colors.warningBorder
+        LedgerCloudSyncState.OFFLINE -> colors.pageBorder
+    }
+    val overallInk = when (cloudSyncState) {
+        LedgerCloudSyncState.SYNCED -> colors.paymentInk
+        LedgerCloudSyncState.FAILED -> colors.creditInk
+        LedgerCloudSyncState.CONFLICT,
+        LedgerCloudSyncState.PENDING,
+        LedgerCloudSyncState.SYNCING -> colors.warningInk
+        LedgerCloudSyncState.OFFLINE -> colors.inkSecondary
     }
 
     Dialog(
@@ -545,7 +597,9 @@ fun SyncQueueOverlay(
             border = BorderStroke(1.dp, colors.pageBorder),
             shadowElevation = 12.dp,
             modifier = Modifier
+                .widthIn(max = 560.dp)
                 .fillMaxWidth(0.93f)
+                .padding(vertical = 16.dp)
                 .heightIn(max = 580.dp)
                 .testTag("sync_queue_dialog")
         ) {
@@ -554,6 +608,28 @@ fun SyncQueueOverlay(
                     title = "Offline Sync Queue",
                     subtitle = subtitleText,
                     onClose = onDismiss
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    color = overallBg,
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(0.75.dp, overallBorder),
+                    modifier = Modifier.testTag("sync_overall_status_chip")
+                ) {
+                    Text(
+                        text = cloudSyncState.label,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = overallInk,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+
+                ModalFeedbackSection(
+                    feedbackBanner = feedbackBanner,
+                    onDismissFeedback = onDismissFeedback
                 )
 
                 Spacer(modifier = Modifier.height(12.dp))
@@ -577,16 +653,19 @@ fun SyncQueueOverlay(
                         val badgeBg = when (item.status) {
                             LedgerSyncStatus.SYNCED -> colors.paymentSoftBg
                             LedgerSyncStatus.FAILED -> colors.creditSoftBg
+                            LedgerSyncStatus.CONFLICT,
                             LedgerSyncStatus.PENDING -> colors.warningSoftBg
                         }
                         val badgeBorder = when (item.status) {
                             LedgerSyncStatus.SYNCED -> colors.paymentBorder
                             LedgerSyncStatus.FAILED -> colors.creditBorder
+                            LedgerSyncStatus.CONFLICT,
                             LedgerSyncStatus.PENDING -> colors.warningBorder
                         }
                         val badgeInk = when (item.status) {
                             LedgerSyncStatus.SYNCED -> colors.paymentInk
                             LedgerSyncStatus.FAILED -> colors.creditInk
+                            LedgerSyncStatus.CONFLICT,
                             LedgerSyncStatus.PENDING -> colors.warningInk
                         }
                         Row(
@@ -609,6 +688,14 @@ fun SyncQueueOverlay(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                if (!item.statusDetail.isNullOrBlank()) {
+                                    Text(
+                                        text = item.statusDetail,
+                                        style = MaterialTheme.typography.labelSmall.copy(color = badgeInk),
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                             Spacer(modifier = Modifier.width(8.dp))
                             Surface(
@@ -634,6 +721,7 @@ fun SyncQueueOverlay(
 
                 Button(
                     onClick = onSyncNowClick,
+                    enabled = !isSyncing,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colors.accentPrimary,
                         contentColor = colors.inkOnDark
@@ -644,7 +732,7 @@ fun SyncQueueOverlay(
                         .height(48.dp)
                         .testTag("process_sync_queue_button")
                 ) {
-                    Text("Process Sync Queue")
+                    Text(if (isSyncing) "Syncing…" else "Process Sync Queue")
                 }
             }
         }
@@ -660,6 +748,8 @@ fun MerchantSettingsOverlay(
     isPinEnabled: Boolean,
     isVoiceResponseEnabled: Boolean,
     canLoadDevDemoData: Boolean = false,
+    feedbackBanner: FeedbackBannerUi? = null,
+    onDismissFeedback: () -> Unit = {},
     onLoadDevDemoData: () -> Unit = {},
     onSaveSettings: (newPin: String, updatedShopName: String) -> Unit,
     onDisablePin: () -> Unit,
@@ -680,13 +770,26 @@ fun MerchantSettingsOverlay(
             shape = RoundedCornerShape(22.dp),
             border = BorderStroke(1.dp, colors.pageBorder),
             shadowElevation = 12.dp,
-            modifier = Modifier.fillMaxWidth(0.93f)
+            modifier = Modifier
+                .widthIn(max = 560.dp)
+                .fillMaxWidth(0.93f)
+                .padding(vertical = 16.dp)
+                .testTag("merchant_settings_dialog")
         ) {
-            Column(modifier = Modifier.padding(20.dp)) {
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp)
+            ) {
                 OverlayHeader(
                     title = "Shop & Security",
                     subtitle = "Configure ledger title, voice speech feedback, and shopkeeper PIN.",
                     onClose = onDismiss
+                )
+
+                ModalFeedbackSection(
+                    feedbackBanner = feedbackBanner,
+                    onDismissFeedback = onDismissFeedback
                 )
 
                 Spacer(modifier = Modifier.height(14.dp))

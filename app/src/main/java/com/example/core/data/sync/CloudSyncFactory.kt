@@ -4,18 +4,23 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import com.example.BuildConfig
+import com.example.core.data.local.PullPersistenceCoordinator
 import com.example.core.data.local.SimpbookDao
 import com.example.core.data.local.SimpbookDatabase
+import com.example.core.data.local.SimpbookPullPersistenceDao
 import com.example.core.data.local.SimpbookSyncPersistenceDao
 import com.example.core.data.repository.LedgerRepositoryImpl
 import com.example.core.data.security.EncryptedCloudSessionStore
 import com.shivapeddi.simpbook.core.data.sync.SupabaseConfig
+import com.shivapeddi.simpbook.core.data.sync.SupabasePullRpcExecutor
 import com.shivapeddi.simpbook.core.data.sync.SupabasePushRpcExecutor
 import com.shivapeddi.simpbook.core.data.sync.SupabaseSyncClientBundle
 import com.shivapeddi.simpbook.core.domain.sync.CloudAuthProvider
 import com.shivapeddi.simpbook.core.domain.sync.CloudSessionStore
 import com.shivapeddi.simpbook.core.domain.sync.MerchantBootstrapProvider
+import com.shivapeddi.simpbook.core.domain.sync.RemotePullGateway
 import com.shivapeddi.simpbook.core.domain.sync.RemoteSyncGateway
+import com.shivapeddi.simpbook.core.domain.sync.UnconfiguredRemotePullGateway
 import com.shivapeddi.simpbook.core.domain.sync.UnconfiguredRemoteSyncGateway
 
 /**
@@ -29,6 +34,7 @@ class CloudSyncRuntime(
     val cloudAuthManager: CloudAuthManager?,
     val syncMetadataStore: RoomSyncMetadataStore,
     val pushGateway: RemoteSyncGateway,
+    val pullGateway: RemotePullGateway = UnconfiguredRemotePullGateway(),
     private val onClose: () -> Unit = {}
 ) {
     fun close() {
@@ -86,13 +92,15 @@ object CloudSyncFactory {
         if (config == null) {
             val syncMetadataStore = RoomSyncMetadataStore(
                 dao = database.simpbookDao(),
-                syncPersistenceDao = database.syncPersistenceDao()
+                syncPersistenceDao = database.syncPersistenceDao(),
+                pullPersistenceDao = database.pullPersistenceDao()
             )
             return CloudSyncRuntime(
                 isConfigured = false,
                 cloudAuthManager = null,
                 syncMetadataStore = syncMetadataStore,
-                pushGateway = UnconfiguredRemoteSyncGateway()
+                pushGateway = UnconfiguredRemoteSyncGateway(),
+                pullGateway = UnconfiguredRemotePullGateway()
             )
         }
 
@@ -100,11 +108,13 @@ object CloudSyncFactory {
         return createFromComponents(
             dao = database.simpbookDao(),
             syncPersistenceDao = database.syncPersistenceDao(),
+            pullPersistenceDao = database.pullPersistenceDao(),
             isConfigured = true,
             sessionStore = EncryptedCloudSessionStore(context = appContext),
             authProvider = clients.authClient,
             bootstrapProvider = clients.bootstrapClient,
             pushRpcExecutor = clients.pushRpcClient,
+            pullRpcExecutor = clients.pullRpcClient,
             connectivityChecker = connectivityChecker,
             clockEpochMs = clockEpochMs,
             onClose = clients::close
@@ -120,17 +130,20 @@ object CloudSyncFactory {
         dao: SimpbookDao,
         syncPersistenceDao: SimpbookSyncPersistenceDao,
         isConfigured: Boolean,
+        pullPersistenceDao: SimpbookPullPersistenceDao? = null,
         sessionStore: CloudSessionStore? = null,
         authProvider: CloudAuthProvider? = null,
         bootstrapProvider: MerchantBootstrapProvider? = null,
         pushRpcExecutor: SupabasePushRpcExecutor? = null,
+        pullRpcExecutor: SupabasePullRpcExecutor? = null,
         connectivityChecker: () -> Boolean = { true },
         clockEpochMs: () -> Long = { System.currentTimeMillis() },
         onClose: () -> Unit = {}
     ): CloudSyncRuntime {
         val syncMetadataStore = RoomSyncMetadataStore(
             dao = dao,
-            syncPersistenceDao = syncPersistenceDao
+            syncPersistenceDao = syncPersistenceDao,
+            pullPersistenceDao = pullPersistenceDao
         )
         if (!isConfigured ||
             sessionStore == null ||
@@ -143,6 +156,7 @@ object CloudSyncFactory {
                 cloudAuthManager = null,
                 syncMetadataStore = syncMetadataStore,
                 pushGateway = UnconfiguredRemoteSyncGateway(),
+                pullGateway = UnconfiguredRemotePullGateway(),
                 onClose = onClose
             )
         }
@@ -160,20 +174,31 @@ object CloudSyncFactory {
             pushRpcExecutor = pushRpcExecutor,
             connectivityChecker = connectivityChecker
         )
+        val pullGateway: RemotePullGateway = if (pullRpcExecutor != null) {
+            AuthenticatedSupabasePullGateway(
+                cloudAuthManager = authManager,
+                syncMetadataStore = syncMetadataStore,
+                pullRpcExecutor = pullRpcExecutor,
+                connectivityChecker = connectivityChecker,
+                clockEpochMs = clockEpochMs
+            )
+        } else {
+            UnconfiguredRemotePullGateway()
+        }
 
         return CloudSyncRuntime(
             isConfigured = true,
             cloudAuthManager = authManager,
             syncMetadataStore = syncMetadataStore,
             pushGateway = pushGateway,
+            pullGateway = pullGateway,
             onClose = onClose
         )
     }
 
     /**
      * Constructs [LedgerRepositoryImpl] wired with the [CloudSyncRuntime]'s [RemoteSyncGateway]
-     * (either [AuthenticatedSupabasePushGateway] or [UnconfiguredRemoteSyncGateway] fallback)
-     * and the atomic [SimpbookSyncPersistenceDao].
+     * and [RemotePullGateway] together with the atomic Room DAOs.
      */
     fun createLedgerRepository(
         database: SimpbookDatabase,
@@ -183,6 +208,7 @@ object CloudSyncFactory {
         dao = database.simpbookDao(),
         syncPersistenceDao = database.syncPersistenceDao(),
         cloudSyncRuntime = cloudSyncRuntime,
+        pullPersistenceCoordinator = database.pullPersistenceDao(),
         clock = clock
     )
 
@@ -190,12 +216,15 @@ object CloudSyncFactory {
         dao: SimpbookDao,
         syncPersistenceDao: SimpbookSyncPersistenceDao,
         cloudSyncRuntime: CloudSyncRuntime,
+        pullPersistenceCoordinator: PullPersistenceCoordinator? = null,
         clock: () -> Long = { System.currentTimeMillis() }
     ): LedgerRepositoryImpl = LedgerRepositoryImpl(
         dao = dao,
         remoteSyncGateway = cloudSyncRuntime.pushGateway,
         clock = clock,
-        syncPersistenceDao = syncPersistenceDao
+        syncPersistenceDao = syncPersistenceDao,
+        remotePullGateway = cloudSyncRuntime.pullGateway,
+        pullPersistenceCoordinator = pullPersistenceCoordinator
     )
 
     private fun isNetworkConnected(context: Context): Boolean {

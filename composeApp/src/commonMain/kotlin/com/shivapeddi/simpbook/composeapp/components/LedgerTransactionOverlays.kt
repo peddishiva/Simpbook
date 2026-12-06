@@ -1,5 +1,10 @@
 package com.shivapeddi.simpbook.composeapp.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -16,6 +21,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -52,6 +58,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.shivapeddi.simpbook.composeapp.design.SimpbookDesign
 import com.shivapeddi.simpbook.composeapp.design.SimpbookIcons
 import com.shivapeddi.simpbook.composeapp.ledger.DraftLineItem
+import com.shivapeddi.simpbook.composeapp.ledger.FeedbackBannerUi
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerAccountPageUi
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerAccountType
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerLanguage
@@ -60,6 +67,7 @@ import com.shivapeddi.simpbook.composeapp.ledger.LedgerTransactionType
 import com.shivapeddi.simpbook.composeapp.ledger.TransactionItemParser
 import com.shivapeddi.simpbook.composeapp.ledger.TransactionRecordUi
 import com.shivapeddi.simpbook.composeapp.ledger.VoiceProposalUi
+import com.shivapeddi.simpbook.composeapp.screen.MinimalFeedbackBanner
 
 /**
  * 1. Mandatory Voice Transaction Preview & Explicit Confirmation Modal.
@@ -71,6 +79,8 @@ fun VoiceConfirmationOverlay(
     proposal: VoiceProposalUi,
     pages: List<LedgerAccountPageUi>,
     language: LedgerLanguage,
+    feedbackBanner: FeedbackBannerUi? = null,
+    onDismissFeedback: () -> Unit = {},
     onConfirmSave: (
         selectedAccountId: String?,
         newAccountName: String,
@@ -120,6 +130,7 @@ fun VoiceConfirmationOverlay(
             border = BorderStroke(1.dp, colors.pageBorder),
             shadowElevation = 12.dp,
             modifier = Modifier
+                .widthIn(max = 560.dp)
                 .fillMaxWidth(0.93f)
                 .padding(vertical = 16.dp)
                 .testTag("voice_confirm_dialog")
@@ -137,6 +148,11 @@ fun VoiceConfirmationOverlay(
                     },
                     subtitle = proposal.confidenceNote,
                     onClose = onDismiss
+                )
+
+                ModalFeedbackSection(
+                    feedbackBanner = feedbackBanner,
+                    onDismissFeedback = onDismissFeedback
                 )
 
                 Spacer(modifier = Modifier.height(14.dp))
@@ -373,6 +389,8 @@ fun ManualEntryOverlay(
     account: LedgerAccountPageUi,
     initialType: LedgerTransactionType,
     language: LedgerLanguage,
+    feedbackBanner: FeedbackBannerUi? = null,
+    onDismissFeedback: () -> Unit = {},
     onConfirmSave: (
         type: LedgerTransactionType,
         amountPaise: Long,
@@ -419,6 +437,7 @@ fun ManualEntryOverlay(
             border = BorderStroke(1.dp, colors.pageBorder),
             shadowElevation = 12.dp,
             modifier = Modifier
+                .widthIn(max = 560.dp)
                 .fillMaxWidth(0.93f)
                 .padding(vertical = 16.dp)
                 .testTag("manual_entry_dialog")
@@ -432,6 +451,11 @@ fun ManualEntryOverlay(
                     title = account.name,
                     subtitle = "${LedgerStrings.pageLabel(account.pageNumber, language)} · Explicit confirmation required",
                     onClose = onDismiss
+                )
+
+                ModalFeedbackSection(
+                    feedbackBanner = feedbackBanner,
+                    onDismissFeedback = onDismissFeedback
                 )
 
                 Spacer(modifier = Modifier.height(14.dp))
@@ -743,6 +767,8 @@ fun AuditCorrectionOverlay(
     account: LedgerAccountPageUi,
     originalTransaction: TransactionRecordUi,
     language: LedgerLanguage,
+    feedbackBanner: FeedbackBannerUi? = null,
+    onDismissFeedback: () -> Unit = {},
     onSubmitCorrection: (
         originalTransactionId: String,
         newType: LedgerTransactionType,
@@ -780,6 +806,7 @@ fun AuditCorrectionOverlay(
             border = BorderStroke(1.dp, colors.warningBorder),
             shadowElevation = 12.dp,
             modifier = Modifier
+                .widthIn(max = 560.dp)
                 .fillMaxWidth(0.93f)
                 .padding(vertical = 16.dp)
                 .testTag("correction_dialog")
@@ -793,6 +820,11 @@ fun AuditCorrectionOverlay(
                     title = "Audit Trail Correction",
                     subtitle = "Original ${originalTransaction.formattedAmount} entry stays preserved as struck-through history.",
                     onClose = onDismiss
+                )
+
+                ModalFeedbackSection(
+                    feedbackBanner = feedbackBanner,
+                    onDismissFeedback = onDismissFeedback
                 )
 
                 Spacer(modifier = Modifier.height(14.dp))
@@ -898,6 +930,28 @@ fun AuditCorrectionOverlay(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+internal fun ModalFeedbackSection(
+    feedbackBanner: FeedbackBannerUi?,
+    onDismissFeedback: () -> Unit
+) {
+    AnimatedVisibility(
+        visible = feedbackBanner != null,
+        enter = expandVertically() + fadeIn(),
+        exit = shrinkVertically() + fadeOut()
+    ) {
+        feedbackBanner?.let { banner ->
+            MinimalFeedbackBanner(
+                banner = banner,
+                onDismiss = onDismissFeedback,
+                modifier = Modifier
+                    .padding(top = 12.dp)
+                    .testTag("overlay_feedback_banner")
+            )
         }
     }
 }

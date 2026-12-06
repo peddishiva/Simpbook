@@ -47,7 +47,22 @@ enum class LedgerTransactionType(val increasesBalance: Boolean) {
 enum class LedgerSyncStatus {
     PENDING,
     SYNCED,
-    FAILED
+    FAILED,
+    CONFLICT
+}
+
+/**
+ * Overall truthful synchronization state surfaced in the Sync UI without inventing SYNCED status
+ * until cloud data is persisted locally and positive sync evidence is verified.
+ */
+@Immutable
+enum class LedgerCloudSyncState(val label: String) {
+    PENDING("Pending"),
+    SYNCING("Syncing"),
+    SYNCED("Synced"),
+    CONFLICT("Conflict"),
+    FAILED("Failed"),
+    OFFLINE("Offline")
 }
 
 /**
@@ -121,7 +136,8 @@ data class LedgerAccountPageUi(
     val formattedTotalAdditions: String,
     val formattedTotalReductions: String,
     val activeTransactionCount: Int,
-    val transactions: List<TransactionRecordUi>
+    val transactions: List<TransactionRecordUi>,
+    val requiresReconciliation: Boolean = false
 )
 
 @Immutable
@@ -139,7 +155,8 @@ data class LedgerSyncItemUi(
     val idempotencyKey: String,
     val payloadPreview: String,
     val status: LedgerSyncStatus,
-    val statusLabel: String
+    val statusLabel: String,
+    val statusDetail: String? = null
 )
 
 @Immutable
@@ -219,7 +236,9 @@ data class LedgerScreenUiState(
     val voiceState: VoiceListeningUiState = VoiceListeningUiState.Idle,
     val feedbackBanner: FeedbackBannerUi? = null,
     val activeOverlay: LedgerOverlayUi = LedgerOverlayUi.None,
-    val isDebugBuild: Boolean = false
+    val isDebugBuild: Boolean = false,
+    val cloudSyncState: LedgerCloudSyncState = LedgerCloudSyncState.PENDING,
+    val isSyncing: Boolean = false
 ) {
     val currentPage: LedgerAccountPageUi?
         get() = pages.getOrNull(currentPageIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0)))
