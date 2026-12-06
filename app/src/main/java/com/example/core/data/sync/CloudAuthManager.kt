@@ -477,19 +477,23 @@ class CloudAuthManager(
      * `sync_metadata.linkedMerchantId` and all offline Room ledger records untouched.
      */
     suspend fun signOut(): Result<Unit> {
-        val currentSession = (sessionStore.readSession() as? CloudSessionReadResult.Present)?.session
-        if (currentSession != null) {
-            try {
-                authProvider.signOut(currentSession.accessToken)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Exception) {
-                // Best-effort remote revoke; local encrypted token wipe must still proceed offline.
-            }
-        }
+        val tokenToRevoke = (sessionStore.readSession() as? CloudSessionReadResult.Present)
+            ?.session
+            ?.accessToken
+        // Always wipe local encrypted tokens and transition state FIRST (fail-closed)
+        // so concurrent sync triggers cannot reuse the revoked session while remote logout runs.
         sessionStore.clearSession()
         stateMutex.withLock {
             _ownershipState.value = MerchantOwnershipState.Unauthenticated
+        }
+        if (!tokenToRevoke.isNullOrBlank()) {
+            try {
+                authProvider.signOut(tokenToRevoke)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // Best-effort remote revoke; local encrypted token wipe already completed.
+            }
         }
         return Result.success(Unit)
     }

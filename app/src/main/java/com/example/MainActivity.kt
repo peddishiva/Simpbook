@@ -13,8 +13,8 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.core.data.ai.GeminiVoiceInterpreter
 import com.example.core.data.local.SimpbookDatabase
-import com.example.core.data.repository.LedgerRepositoryImpl
 import com.example.core.data.security.PinSecurityManager
+import com.example.core.data.sync.CloudSyncFactory
 import com.example.core.platform.configureAppCheck
 import com.example.core.platform.speech.AndroidSpeechService
 import com.example.ui.screens.SimpbookNotebookScreen
@@ -36,21 +36,30 @@ class MainActivity : ComponentActivity() {
         )
 
         val appContext = applicationContext
-        val database = SimpbookDatabase.getInstance(appContext)
-        val repository = LedgerRepositoryImpl(database.simpbookDao())
-        val voiceInterpreter = GeminiVoiceInterpreter()
-        val securityManager = PinSecurityManager(appContext)
 
         setContent {
             SimpbookDesignTheme(fonts = androidSimpbookFontFamilies()) {
                 val simpbookViewModel: SimpbookViewModel = viewModel(
                     factory = viewModelFactory {
                         initializer {
+                            // Constructed once per ViewModelStore lifetime to avoid duplicate
+                            // CloudAuthManager, HttpClient, or LedgerRepositoryImpl instances.
+                            val database = SimpbookDatabase.getInstance(appContext)
+                            val cloudSyncRuntime = CloudSyncFactory.createFromBuildConfig(
+                                context = appContext,
+                                database = database
+                            )
+                            val repository = CloudSyncFactory.createLedgerRepository(
+                                database = database,
+                                cloudSyncRuntime = cloudSyncRuntime
+                            )
                             SimpbookViewModel(
                                 repository = repository,
-                                voiceInterpreter = voiceInterpreter,
+                                voiceInterpreter = GeminiVoiceInterpreter(),
                                 speechService = AndroidSpeechService(appContext),
-                                securityManager = securityManager
+                                securityManager = PinSecurityManager(appContext),
+                                cloudAuthManager = cloudSyncRuntime.cloudAuthManager,
+                                onCloseCloudRuntime = cloudSyncRuntime::close
                             )
                         }
                     }
