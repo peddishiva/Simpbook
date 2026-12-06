@@ -25,7 +25,7 @@ It combines a minimalist digital ruled ledger UI (built with Compose Multiplatfo
   - PBKDF2-HMAC-SHA256 key derivation (`Pbkdf2PinKeyDerivation`) with Android Keystore AES-GCM secret wrapping (`AndroidKeystoreSecretBox`) and brute-force lockout protection.
   - Encrypted PIN preferences (`simpbook_merchant_prefs.preferences_pb`) are explicitly excluded from Android cloud backup and device transfer (`backup_rules.xml`, `data_extraction_rules.xml`).
 - **Safe Offline-First Room Persistence & Migrations**
-  - Local Room SQLite database with explicit versioned migrations (`v1 -> v2`), zero destructive migration fallbacks, and committed Room schema snapshots (`app/schemas/`).
+  - Local Room SQLite database with explicit versioned migrations through Room schema version 3 (including the additive `v2 -> v3` sync metadata migration), zero destructive migration fallbacks, and committed Room schema snapshots (`app/schemas/` (currently committed schema snapshots 1 and 2; Room database code is at version 3)).
   - Fresh installations start genuinely empty with zero automatic demo-data seeding (a manual demo-data loader exists for debug builds only and is blocked in release builds and non-empty ledgers).
 - **Truthful Offline-First Sync Queue**
   - Every local write creates a `PENDING` sync queue entry with a stable idempotency key and state-machine transitions (`SyncStateMachine`).
@@ -120,7 +120,7 @@ Simpbook runs fully offline for ledger accounts, manual entry, search, PIN lock,
 
 > **Build resilience:** Both `gradle.properties` (`googleServices.missing.passthrough=true`) and `app/build.gradle.kts` (`MissingGoogleServicesStrategy.WARN`) allow local compilation and unit tests to succeed even when `app/google-services.json` is not yet present.
 
-### 3. Supabase Cloud Sync Setup (Optional — Backend Schema Ready, Client Integration Pending)
+### 3. Supabase Cloud Sync Setup (Optional — Backend and Authenticated Push Client Implemented; App Wiring Pending)
 Offline local ledger operations never require a Supabase account or network connectivity. When you are ready to provision optional cloud backup and multi-device sync using a dedicated Supabase project:
 
 1. **Create a Dedicated Supabase Project**
@@ -151,7 +151,7 @@ Offline local ledger operations never require a Supabase account or network conn
      - `SUPABASE_PUBLISHABLE_KEY` (your project's public publishable / anon key)
    - **Never** place the Supabase `service_role` / secret key in `.env`, `.env.example`, or Android client code.
 
-> **Current status:** Only Phase 3A (Supabase SQL schema, RLS policies, triggers, RPCs, verification script, and setup docs) is complete. Android/KMP client authentication and `SupabaseRemoteSyncGateway` integration are scheduled for Phases 3B–3E; `UnconfiguredRemoteSyncGateway` remains active until then.
+> **Current status:** Phase 3A backend, Phase 3B-1 authentication/session persistence, and Phase 3B-2 authenticated push gateway, RPC client, acknowledgement validation, retry/backoff, and conflict handling are implemented. `CloudSyncFactory` assembles the stack, but it is opt-in and is **not yet wired into `MainActivity` or `SimpbookViewModel`**. The app therefore still uses `UnconfiguredRemoteSyncGateway` by default; local writes remain safely queued and are not uploaded from the running app yet.
 
 ---
 
@@ -190,7 +190,7 @@ Offline local ledger operations never require a Supabase account or network conn
 
 ## Current Limitations
 
-- **Production Cloud Sync Client Integration Pending (Backend Schema Ready):** The versioned Supabase PostgreSQL schema, `FORCE ROW LEVEL SECURITY` policies, triggers, `SECURITY INVOKER` RPCs, and verification SQL script are prepared in `supabase/` (Phase 3A). The Android/KMP Supabase Auth & `SupabaseRemoteSyncGateway` client integration is not yet implemented, so `UnconfiguredRemoteSyncGateway` remains active and all local transactions safely stay `PENDING` on-device and work fully offline.
+- **App-level Cloud Sync Wiring Pending:** The authenticated Supabase push client and `CloudSyncFactory` are implemented (Phases 3B-1 and 3B-2), but `MainActivity` still constructs `LedgerRepositoryImpl` without a configured `RemoteSyncGateway`. The repository therefore defaults to `UnconfiguredRemoteSyncGateway`; end-to-end app-triggered upload, lifecycle handling, and device/network validation remain pending.
 - **Android-First Delivery (iOS Bindings Pending):** Shared UI (`:composeApp`) and financial domain (`:core:domain`) compile as Kotlin Multiplatform modules, while iOS-specific storage, speech, and Keychain bindings are not yet implemented (`MainViewController.kt` is currently a UI entry shell).
 - **Legacy Files Temporarily Retained:** Pre-redesign UI/domain compatibility files in `:app` are intentionally retained during the incremental migration and will be cleaned up in a dedicated cleanup milestone.
 - **Robolectric Offline/Rate-Limit Sensitivity:** `ExampleRobolectricTest` downloads Android framework jars from Maven Central on first run; in restricted or rate-limited CI/container environments, run the bundled-SQLite and JVM test suites listed above.
