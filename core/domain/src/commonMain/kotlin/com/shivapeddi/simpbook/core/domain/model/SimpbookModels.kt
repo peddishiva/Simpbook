@@ -182,8 +182,24 @@ data class AccountBalanceSummary(
     val totalReductionsPaise: Long,  // Payments received (Customer) or Payments made (Supplier)
     val netBalancePaise: Long,       // Positive = Customer owes shop / Shop owes supplier
     val activeTransactionCount: Int,
-    val correctionCount: Int
+    val correctionCount: Int,
+    val unresolvedConflictCount: Int = 0,
+    val unresolvedCorrectionConflictCount: Int = 0
 ) {
+    /**
+     * True when at least one transaction or correction on this account is quarantined in
+     * [SyncStatus.CONFLICT] (e.g., SQLSTATE `40901` losing local correction) and awaits
+     * authoritative pull reconciliation in Phase 3B-3.
+     */
+    val requiresAuthoritativeReconciliation: Boolean
+        get() = unresolvedCorrectionConflictCount > 0 || unresolvedConflictCount > 0
+
+    /**
+     * False whenever [requiresAuthoritativeReconciliation] is true so callers never treat
+     * a locally preserved conflicting balance as server-authoritative.
+     */
+    val isBalanceAuthoritative: Boolean
+        get() = !requiresAuthoritativeReconciliation
     /**
      * Human-readable accounting status in English, Hindi, or Telugu.
      */

@@ -151,7 +151,7 @@ class SupabaseMerchantBootstrapClient(
         return VerifiedMerchantProfile(
             merchantId = merchantId,
             shopName = dto.shopName?.trim()?.ifEmpty { DEFAULT_SHOP_NAME } ?: DEFAULT_SHOP_NAME,
-            preferredLanguage = normalizeLanguage(dto.preferredLanguage ?: "en"),
+            preferredLanguage = normalizeLanguage(dto.preferredLanguage ?: DEFAULT_LANGUAGE),
             accountStatus = status,
             lastSyncSeq = lastSyncSeq
         )
@@ -175,12 +175,18 @@ class SupabaseMerchantBootstrapClient(
     companion object {
         const val RPC_BOOTSTRAP_MERCHANT = "rpc_bootstrap_merchant"
         private const val DEFAULT_SHOP_NAME = "My Kirana Bahi Khata"
+        private const val DEFAULT_LANGUAGE = "ENGLISH"
         private const val MAX_SHOP_NAME_LENGTH = 120
-        private val SUPPORTED_LANGUAGES = setOf("en", "hi", "te")
 
-        fun normalizeLanguage(languageCode: String): String {
-            val normalized = languageCode.trim().lowercase()
-            return if (normalized in SUPPORTED_LANGUAGES) normalized else "en"
+        /**
+         * Normalizes app language codes (`en`, `hi`, `te`) or enum names (`ENGLISH`, `HINDI`, `TELUGU`)
+         * to the exact values enforced by Phase 3A `ledger.merchants.chk_merchants_language`.
+         */
+        fun normalizeLanguage(languageCode: String): String = when (languageCode.trim().uppercase()) {
+            "EN", "ENGLISH" -> "ENGLISH"
+            "HI", "HINDI" -> "HINDI"
+            "TE", "TELUGU" -> "TELUGU"
+            else -> DEFAULT_LANGUAGE
         }
     }
 }

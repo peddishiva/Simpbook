@@ -314,36 +314,26 @@ class SimpbookSyncFlowTest {
             voiceTranscript = null
         ).getOrThrow()
 
-        // Run 1: Timeout on account, Server 503 on tx1, Invalid blank-receipt ACK on tx2
+        // Run 1: Timeout on account must halt batch cleanly (children deferred / not attempted yet)
         scriptedResults.addLast {
             RemoteSyncAckResult.RetryableFailure(SyncFailureReason.TIMEOUT, "Socket timeout")
         }
-        scriptedResults.addLast {
-            RemoteSyncAckResult.RetryableFailure(SyncFailureReason.SERVER_ERROR, "HTTP 503 Service Unavailable")
-        }
-        scriptedResults.addLast {
-            RemoteSyncAckResult.Acknowledged(
-                entityId = tx2.id,
-                idempotencyKey = tx2.idempotencyKey,
-                serverReceiptId = "", // INVALID: blank server receipt
-                serverTimestampEpochMs = nowEpochMs
-            )
-        }
 
         val run1 = repository.syncPendingQueue().getOrThrow()
-        assertEquals(3, run1.attemptedCount)
+        assertEquals(1, run1.attemptedCount)
         assertEquals(0, run1.acknowledgedCount)
-        assertEquals(3, run1.failedRetryableCount)
+        assertEquals(1, run1.failedRetryableCount)
+        assertEquals(SyncFailureReason.TIMEOUT, run1.lastFailureReason)
         assertEquals(3, run1.remainingPendingCount)
         assertFalse(run1.isFullySynced)
 
-        // All local records MUST still exist (NEVER deleted!) and be marked FAILED with retryCount == 1
+        // All local records MUST still exist (NEVER deleted!); account is FAILED (retryCount == 1), children still PENDING
         assertNotNull(repository.getAccountById(account.id))
         assertEquals(SyncStatus.FAILED, repository.getAccountById(account.id)!!.syncStatus)
         val localTxsAfterRun1 = repository.observeTransactionsForAccount(account.id).first()
         assertEquals(2, localTxsAfterRun1.size)
-        assertTrue(localTxsAfterRun1.all { it.syncStatus == SyncStatus.FAILED })
-        assertTrue(repository.observeSyncQueue().first().all { it.status == SyncStatus.FAILED && it.retryCount == 1 })
+        assertTrue(localTxsAfterRun1.all { it.syncStatus == SyncStatus.PENDING })
+        assertEquals(1, repository.observeSyncQueue().first().first { it.entityId == account.id }.retryCount)
 
         // Run 2: Authentication failure on account must halt batch cleanly & increment retryCount on account only
         scriptedResults.addLast {
@@ -357,20 +347,29 @@ class SimpbookSyncFlowTest {
         assertEquals(3, run2.remainingPendingCount)
         val queueAfterRun2 = repository.observeSyncQueue().first()
         assertEquals(2, queueAfterRun2.first { it.entityId == account.id }.retryCount)
-        assertEquals(1, queueAfterRun2.first { it.entityId == tx1.id }.retryCount)
-        assertEquals(1, queueAfterRun2.first { it.entityId == tx2.id }.retryCount)
+        assertEquals(0, queueAfterRun2.first { it.entityId == tx1.id }.retryCount)
+        assertEquals(0, queueAfterRun2.first { it.entityId == tx2.id }.retryCount)
 
-        // Run 3: Unexpected runtime exception on account + network error on tx1 + valid ACK on tx2
-        scriptedResults.addLast { throw RuntimeException("Unexpected socket reset") }
+        // Run 3: Account succeeds with valid UUID receipt, Server 503 on tx1, Invalid blank-receipt ACK on tx2
         scriptedResults.addLast {
-            RemoteSyncAckResult.RetryableFailure(SyncFailureReason.OFFLINE_OR_NETWORK, "Connection dropped")
+            RemoteSyncAckResult.Acknowledged(
+                entityId = account.id,
+                idempotencyKey = account.idempotencyKey,
+                serverReceiptId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                serverTimestampEpochMs = nowEpochMs + 1_000L,
+                serverSyncSeq = 1L,
+                resolvedPageNumber = account.pageNumber
+            )
+        }
+        scriptedResults.addLast {
+            RemoteSyncAckResult.RetryableFailure(SyncFailureReason.SERVER_ERROR, "HTTP 503 Service Unavailable")
         }
         scriptedResults.addLast {
             RemoteSyncAckResult.Acknowledged(
                 entityId = tx2.id,
                 idempotencyKey = tx2.idempotencyKey,
-                serverReceiptId = "rcpt_tx2_ok",
-                serverTimestampEpochMs = nowEpochMs + 5_000L
+                serverReceiptId = "", // INVALID: blank server receipt
+                serverTimestampEpochMs = nowEpochMs + 1_000L
             )
         }
         val run3 = repository.syncPendingQueue().getOrThrow()
@@ -379,12 +378,29 @@ class SimpbookSyncFlowTest {
         assertEquals(2, run3.failedRetryableCount)
         assertEquals(2, run3.remainingPendingCount)
 
-        // Only tx2 is SYNCED; account and tx1 remain intact locally as FAILED (retryable)
-        val localTxsAfterRun3 = repository.observeTransactionsForAccount(account.id).first()
-        assertEquals(2, localTxsAfterRun3.size)
-        assertEquals(SyncStatus.FAILED, localTxsAfterRun3.first { it.id == tx1.id }.syncStatus)
-        assertEquals(SyncStatus.SYNCED, localTxsAfterRun3.first { it.id == tx2.id }.syncStatus)
-        assertEquals(SyncStatus.FAILED, repository.getAccountById(account.id)!!.syncStatus)
+        // Run 4: Unexpected runtime exception on tx1 + valid UUID ACK on tx2
+        scriptedResults.addLast { throw RuntimeException("Unexpected socket reset") }
+        scriptedResults.addLast {
+            RemoteSyncAckResult.Acknowledged(
+                entityId = tx2.id,
+                idempotencyKey = tx2.idempotencyKey,
+                serverReceiptId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                serverTimestampEpochMs = nowEpochMs + 5_000L,
+                serverSyncSeq = 2L
+            )
+        }
+        val run4 = repository.syncPendingQueue().getOrThrow()
+        assertEquals(2, run4.attemptedCount)
+        assertEquals(1, run4.acknowledgedCount)
+        assertEquals(1, run4.failedRetryableCount)
+        assertEquals(1, run4.remainingPendingCount)
+
+        // Account and tx2 are SYNCED; tx1 remains intact locally as FAILED (retryable)
+        val localTxsAfterRun4 = repository.observeTransactionsForAccount(account.id).first()
+        assertEquals(2, localTxsAfterRun4.size)
+        assertEquals(SyncStatus.FAILED, localTxsAfterRun4.first { it.id == tx1.id }.syncStatus)
+        assertEquals(SyncStatus.SYNCED, localTxsAfterRun4.first { it.id == tx2.id }.syncStatus)
+        assertEquals(SyncStatus.SYNCED, repository.getAccountById(account.id)!!.syncStatus)
     }
 
     @Test
@@ -611,8 +627,10 @@ class SimpbookSyncFlowTest {
                         RemoteSyncAckResult.Acknowledged(
                             entityId = request.entityId,
                             idempotencyKey = request.idempotencyKey,
-                            serverReceiptId = "rcpt_acc_1",
-                            serverTimestampEpochMs = nowEpochMs
+                            serverReceiptId = "11111111-1111-4111-8111-111111111111",
+                            serverTimestampEpochMs = nowEpochMs,
+                            serverSyncSeq = 1L,
+                            resolvedPageNumber = 1
                         )
                     } else {
                         RemoteSyncAckResult.PermanentConflict(
@@ -717,12 +735,15 @@ class SimpbookSyncFlowTest {
                 )
             }
 
+            val seq = receiptCounter.incrementAndGet()
             return RemoteSyncAckResult.Acknowledged(
                 entityId = request.entityId,
                 idempotencyKey = request.idempotencyKey,
-                serverReceiptId = "srv_rcpt_${receiptCounter.incrementAndGet()}",
+                serverReceiptId = String.format("00000000-0000-4000-8000-%012d", seq),
                 serverTimestampEpochMs = clock(),
-                wasDuplicate = wasDuplicate
+                wasDuplicate = wasDuplicate,
+                serverSyncSeq = seq.toLong(),
+                resolvedPageNumber = if (request.entityType == "ACCOUNT") 1 else null
             )
         }
     }

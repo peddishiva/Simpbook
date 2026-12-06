@@ -202,4 +202,5 @@ interface SyncMetadataStore {
         verifiedEpochMs: Long
     )
     suspend fun markSyncBlocked(reason: String?)
+    suspend fun recordLastPushEpochMs(pushEpochMs: Long) {}
 }

@@ -250,6 +250,169 @@ interface SimpbookDao {
     }
 }
 
+/**
+ * Dedicated Room DAO for Phase 3B-2 atomic push-sync persistence and parent sync-evidence lookups.
+ *
+ * Kept separate from [SimpbookDao] so existing DAO consumers remain untouched while preserving
+ * Room Schema Version 3 with zero migrations.
+ *
+ * Critical financial invariants:
+ * - Never alters `ledger_accounts.pageNumber` during push ACK (Option B: deferred to Phase 3B-3).
+ * - When a `TRANSACTION_CORRECTION` is acknowledged, restores the original transaction's
+ *   `syncStatus = 'SYNCED'` only if it is `PENDING` with no unsynced `TRANSACTION` queue entry,
+ *   while strictly preserving the original transaction's existing `serverSyncSeq`.
+ * - Assigns the correction's `serverSyncSeq` ONLY to the correction transaction row and its
+ *   corresponding `CORRECTED` audit log row.
+ */
+@Dao
+interface SimpbookSyncPersistenceDao {
+
+    @Query(
+        """
+        SELECT * FROM sync_queue
+        WHERE entityType = :entityType AND entityId = :entityId
+        ORDER BY createdAtEpochMs DESC
+        LIMIT 1
+        """
+    )
+    suspend fun getSyncQueueEntryForEntity(entityType: String, entityId: String): SyncQueueEntity?
+
+    @Query(
+        """
+        UPDATE sync_queue
+        SET status = :status,
+            retryCount = :retryCount,
+            lastAttemptEpochMs = :lastAttempt,
+            lastError = :lastError,
+            serverReceiptId = COALESCE(:serverReceiptId, serverReceiptId)
+        WHERE id = :id
+        """
+    )
+    suspend fun updateSyncQueueOutcome(
+        id: String,
+        status: String,
+        retryCount: Int,
+        lastAttempt: Long,
+        lastError: String?,
+        serverReceiptId: String?
+    )
+
+    @Query(
+        """
+        UPDATE ledger_accounts
+        SET syncStatus = :syncStatus,
+            serverSyncSeq = COALESCE(:serverSyncSeq, serverSyncSeq)
+        WHERE id = :entityId
+        """
+    )
+    suspend fun updateAccountSyncOutcome(
+        entityId: String,
+        syncStatus: String,
+        serverSyncSeq: Long?
+    )
+
+    @Query(
+        """
+        UPDATE ledger_transactions
+        SET syncStatus = :syncStatus,
+            serverSyncSeq = COALESCE(:serverSyncSeq, serverSyncSeq)
+        WHERE id = :entityId
+        """
+    )
+    suspend fun updateTransactionSyncOutcome(
+        entityId: String,
+        syncStatus: String,
+        serverSyncSeq: Long?
+    )
+
+    /**
+     * Restores an original transaction's `syncStatus` to `'SYNCED'` after its correction is
+     * acknowledged, ONLY when the original row is currently `'PENDING'` and has no unsynced
+     * `TRANSACTION` queue entry remaining. Explicitly leaves `serverSyncSeq` untouched.
+     */
+    @Query(
+        """
+        UPDATE ledger_transactions
+        SET syncStatus = 'SYNCED'
+        WHERE id = :transactionId
+          AND syncStatus = 'PENDING'
+          AND NOT EXISTS (
+              SELECT 1 FROM sync_queue
+              WHERE entityType = 'TRANSACTION'
+                AND entityId = :transactionId
+                AND status IN ('PENDING', 'FAILED', 'CONFLICT')
+          )
+        """
+    )
+    suspend fun restoreOriginalTransactionSyncedIfPending(transactionId: String)
+
+    @Query("UPDATE audit_logs SET serverSyncSeq = :serverSyncSeq WHERE transactionId = :transactionId")
+    suspend fun updateAuditLogServerSyncSeq(transactionId: String, serverSyncSeq: Long)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertSyncMetadataIfAbsent(metadata: SyncMetadataEntity)
+
+    @Query("UPDATE sync_metadata SET lastPushEpochMs = :pushEpochMs WHERE id = 1")
+    suspend fun updateLastPushEpochMs(pushEpochMs: Long)
+
+    /**
+     * Atomically persists a Phase 3B-2 push outcome across `sync_queue`, the entity table,
+     * `audit_logs`, and `sync_metadata.lastPushEpochMs`.
+     */
+    @Transaction
+    suspend fun applyPushOutcomeTransactional(
+        queueEntryId: String,
+        entityType: String,
+        entityId: String,
+        relatedTransactionId: String?,
+        newStatus: String,
+        retryCount: Int,
+        lastAttemptEpochMs: Long,
+        lastError: String? = null,
+        serverReceiptId: String? = null,
+        serverSyncSeq: Long? = null
+    ) {
+        updateSyncQueueOutcome(
+            id = queueEntryId,
+            status = newStatus,
+            retryCount = retryCount,
+            lastAttempt = lastAttemptEpochMs,
+            lastError = lastError,
+            serverReceiptId = serverReceiptId
+        )
+        val validSeq = serverSyncSeq?.takeIf { newStatus == "SYNCED" && it > 0L }
+        if (entityType == "ACCOUNT") {
+            updateAccountSyncOutcome(
+                entityId = entityId,
+                syncStatus = newStatus,
+                serverSyncSeq = validSeq
+            )
+        } else {
+            updateTransactionSyncOutcome(
+                entityId = entityId,
+                syncStatus = newStatus,
+                serverSyncSeq = validSeq
+            )
+            if (validSeq != null) {
+                updateAuditLogServerSyncSeq(
+                    transactionId = entityId,
+                    serverSyncSeq = validSeq
+                )
+            }
+            if (entityType == "TRANSACTION_CORRECTION" &&
+                relatedTransactionId != null &&
+                newStatus == "SYNCED"
+            ) {
+                restoreOriginalTransactionSyncedIfPending(relatedTransactionId)
+            }
+        }
+        if (newStatus == "SYNCED") {
+            insertSyncMetadataIfAbsent(SyncMetadataEntity(id = SyncMetadataEntity.SINGLETON_ID))
+            updateLastPushEpochMs(lastAttemptEpochMs)
+        }
+    }
+}
+
 @Database(
     entities = [
         AccountEntity::class,
@@ -263,6 +426,7 @@ interface SimpbookDao {
 )
 abstract class SimpbookDatabase : RoomDatabase() {
     abstract fun simpbookDao(): SimpbookDao
+    abstract fun syncPersistenceDao(): SimpbookSyncPersistenceDao
 
     companion object {
         const val DATABASE_NAME = "simpbook_bahi_khata.db"

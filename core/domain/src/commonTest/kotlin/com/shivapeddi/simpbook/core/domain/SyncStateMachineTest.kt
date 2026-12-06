@@ -1,11 +1,17 @@
 package com.shivapeddi.simpbook.core.domain
 
+import com.shivapeddi.simpbook.core.domain.finance.FinancialCalculator
+import com.shivapeddi.simpbook.core.domain.model.AccountType
+import com.shivapeddi.simpbook.core.domain.model.LedgerAccount
+import com.shivapeddi.simpbook.core.domain.model.LedgerTransaction
 import com.shivapeddi.simpbook.core.domain.model.SyncStatus
+import com.shivapeddi.simpbook.core.domain.model.TransactionType
 import com.shivapeddi.simpbook.core.domain.sync.CloudAuthSession
 import com.shivapeddi.simpbook.core.domain.sync.MerchantAccountStatus
 import com.shivapeddi.simpbook.core.domain.sync.MerchantOwnershipState
 import com.shivapeddi.simpbook.core.domain.sync.RemoteSyncAckResult
 import com.shivapeddi.simpbook.core.domain.sync.RemoteSyncUploadRequest
+import com.shivapeddi.simpbook.core.domain.sync.SyncConflictDetailCodec
 import com.shivapeddi.simpbook.core.domain.sync.SyncFailureReason
 import com.shivapeddi.simpbook.core.domain.sync.SyncStateMachine
 import com.shivapeddi.simpbook.core.domain.sync.UnconfiguredRemoteSyncGateway
@@ -13,14 +19,20 @@ import com.shivapeddi.simpbook.core.domain.sync.VerifiedMerchantProfile
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class SyncStateMachineTest {
 
-    private fun sampleRequest(attempt: Int = 1) = RemoteSyncUploadRequest(
+    private val validUuid = "11111111-1111-4111-8111-111111111111"
+
+    private fun sampleRequest(
+        attempt: Int = 1,
+        entityType: String = "TRANSACTION"
+    ) = RemoteSyncUploadRequest(
         queueEntryId = "sync_1",
-        entityType = "TRANSACTION",
+        entityType = entityType,
         entityId = "tx_1001",
         idempotencyKey = "idem_1001",
         payloadJson = """{"id":"tx_1001","amountPaise":50000}""",
@@ -34,9 +46,10 @@ class SyncStateMachineTest {
         val validAck = RemoteSyncAckResult.Acknowledged(
             entityId = "tx_1001",
             idempotencyKey = "idem_1001",
-            serverReceiptId = "srv_rcpt_991",
+            serverReceiptId = validUuid,
             serverTimestampEpochMs = 1_760_000_050_000L,
-            wasDuplicate = false
+            wasDuplicate = false,
+            serverSyncSeq = 14L
         )
 
         val fromPending = SyncStateMachine.evaluateOutcome(
@@ -78,22 +91,35 @@ class SyncStateMachineTest {
                 serverTimestampEpochMs = 1_760_000_050_000L
             ),
             RemoteSyncAckResult.Acknowledged(
+                entityId = "tx_1001",
+                idempotencyKey = "idem_1001",
+                serverReceiptId = "not-a-valid-uuid", // Non-UUID receipt
+                serverTimestampEpochMs = 1_760_000_050_000L
+            ),
+            RemoteSyncAckResult.Acknowledged(
                 entityId = "tx_WRONG",
                 idempotencyKey = "idem_1001",
-                serverReceiptId = "srv_rcpt_1",
+                serverReceiptId = validUuid,
                 serverTimestampEpochMs = 1_760_000_050_000L
             ),
             RemoteSyncAckResult.Acknowledged(
                 entityId = "tx_1001",
                 idempotencyKey = "idem_WRONG",
-                serverReceiptId = "srv_rcpt_1",
+                serverReceiptId = validUuid,
                 serverTimestampEpochMs = 1_760_000_050_000L
             ),
             RemoteSyncAckResult.Acknowledged(
                 entityId = "tx_1001",
                 idempotencyKey = "idem_1001",
-                serverReceiptId = "srv_rcpt_1",
+                serverReceiptId = validUuid,
                 serverTimestampEpochMs = 0L // Invalid timestamp
+            ),
+            RemoteSyncAckResult.Acknowledged(
+                entityId = "tx_1001",
+                idempotencyKey = "idem_1001",
+                serverReceiptId = validUuid,
+                serverTimestampEpochMs = 1_760_000_050_000L,
+                serverSyncSeq = 0L // Non-positive sync_seq
             )
         )
 
@@ -110,6 +136,18 @@ class SyncStateMachineTest {
             assertFalse(transition.wasAcknowledged)
             assertEquals(SyncFailureReason.INVALID_ACKNOWLEDGEMENT, transition.failureReason)
         }
+
+        // Account acknowledgement with invalid resolvedPageNumber < 1 must be rejected
+        val accountRequest = sampleRequest(entityType = "ACCOUNT")
+        val badPageAck = RemoteSyncAckResult.Acknowledged(
+            entityId = "tx_1001",
+            idempotencyKey = "idem_1001",
+            serverReceiptId = validUuid,
+            serverTimestampEpochMs = 1_760_000_050_000L,
+            serverSyncSeq = 1L,
+            resolvedPageNumber = 0
+        )
+        assertFalse(badPageAck.isValidFor(accountRequest))
     }
 
     @Test
@@ -144,7 +182,7 @@ class SyncStateMachineTest {
     }
 
     @Test
-    fun retryableFailuresIncrementRetryCountAndHaltOnAuthOrInactiveMerchant() {
+    fun retryableFailuresIncrementRetryCountAndHaltOnTimeoutAuthForbiddenOrInactiveMerchant() {
         val request = sampleRequest()
 
         val timeoutTransition = SyncStateMachine.evaluateOutcome(
@@ -159,8 +197,36 @@ class SyncStateMachineTest {
         assertEquals(SyncStatus.FAILED, timeoutTransition.newStatus)
         assertEquals(1, timeoutTransition.newRetryCount)
         assertTrue(timeoutTransition.shouldPersistUpdate)
-        assertFalse(timeoutTransition.shouldHaltBatch)
+        assertTrue(timeoutTransition.shouldHaltBatch)
         assertEquals(SyncFailureReason.TIMEOUT, timeoutTransition.failureReason)
+
+        val forbiddenTransition = SyncStateMachine.evaluateOutcome(
+            request = request,
+            currentStatus = SyncStatus.PENDING,
+            currentRetryCount = 0,
+            result = RemoteSyncAckResult.RetryableFailure(
+                reason = SyncFailureReason.AUTHORIZATION_FORBIDDEN,
+                message = "HTTP 403 Forbidden"
+            )
+        )
+        assertEquals(SyncStatus.FAILED, forbiddenTransition.newStatus)
+        assertEquals(1, forbiddenTransition.newRetryCount)
+        assertTrue(forbiddenTransition.shouldHaltBatch)
+        assertEquals(SyncFailureReason.AUTHORIZATION_FORBIDDEN, forbiddenTransition.failureReason)
+
+        val clockSkewTransition = SyncStateMachine.evaluateOutcome(
+            request = request,
+            currentStatus = SyncStatus.PENDING,
+            currentRetryCount = 0,
+            result = RemoteSyncAckResult.RetryableFailure(
+                reason = SyncFailureReason.CLOCK_SKEW,
+                message = "INVALID_TRANSACTION_DATE"
+            )
+        )
+        assertEquals(SyncStatus.FAILED, clockSkewTransition.newStatus)
+        assertEquals(1, clockSkewTransition.newRetryCount)
+        assertFalse(clockSkewTransition.shouldHaltBatch)
+        assertEquals(SyncFailureReason.CLOCK_SKEW, clockSkewTransition.failureReason)
 
         val authTransition = SyncStateMachine.evaluateOutcome(
             request = request,
@@ -192,7 +258,7 @@ class SyncStateMachineTest {
     }
 
     @Test
-    fun permanentConflictQuarantinesItemAndOwnershipBlockedHaltsWithoutMutation() {
+    fun permanentConflictQuarantinesItemAndConflictCodecRoundTripsWinningCorrectionId() {
         val request = sampleRequest()
 
         val conflict = SyncStateMachine.evaluateOutcome(
@@ -200,8 +266,9 @@ class SyncStateMachineTest {
             currentStatus = SyncStatus.PENDING,
             currentRetryCount = 0,
             result = RemoteSyncAckResult.PermanentConflict(
-                errorCode = "40903",
-                message = "IDEMPOTENCY_KEY_REUSE_MISMATCH"
+                errorCode = "40901",
+                message = "CONFLICT_ALREADY_CORRECTED",
+                detail = "tx_corr_remote_winner_99"
             )
         )
         assertEquals(SyncStatus.CONFLICT, conflict.newStatus)
@@ -210,6 +277,17 @@ class SyncStateMachineTest {
         assertFalse(conflict.shouldHaltBatch)
         assertFalse(conflict.wasAcknowledged)
         assertEquals(SyncFailureReason.PERMANENT_CONFLICT, conflict.failureReason)
+
+        val encoded = SyncConflictDetailCodec.encode(
+            errorCode = "40901",
+            message = "CONFLICT_ALREADY_CORRECTED",
+            winningCorrectionId = "tx_corr_remote_winner_99"
+        )
+        val decoded = SyncConflictDetailCodec.decode(encoded)
+        assertNotNull(decoded)
+        assertEquals("40901", decoded.errorCode)
+        assertEquals("CONFLICT_ALREADY_CORRECTED", decoded.message)
+        assertEquals("tx_corr_remote_winner_99", decoded.winningCorrectionId)
 
         val blocked = SyncStateMachine.evaluateOutcome(
             request = request,
@@ -223,6 +301,69 @@ class SyncStateMachineTest {
         assertTrue(blocked.shouldHaltBatch)
         assertFalse(blocked.wasAcknowledged)
         assertEquals(SyncFailureReason.MERCHANT_OWNERSHIP_BLOCKED, blocked.failureReason)
+    }
+
+    @Test
+    fun financialCalculatorFlagsAccountRequiringAuthoritativeReconciliationOnConflictedCorrection() {
+        val account = LedgerAccount(
+            id = "acc_1",
+            pageNumber = 1,
+            name = "Ravi Kumar",
+            phoneNumber = "",
+            accountType = AccountType.CUSTOMER,
+            openingBalancePaise = 10_000L,
+            villageOrNotes = "",
+            createdAtEpochMs = 1_765_000_000_000L,
+            updatedAtEpochMs = 1_765_000_000_000L
+        )
+        val originalTx = LedgerTransaction(
+            id = "tx_orig",
+            idempotencyKey = "idem_orig",
+            accountId = "acc_1",
+            type = TransactionType.CREDIT_GIVEN,
+            amountPaise = 50_000L,
+            itemDescription = "Atta",
+            transactionDateEpochMs = 1_765_000_000_000L,
+            createdAtEpochMs = 1_765_000_000_000L,
+            isBackdated = false,
+            isReversedByCorrection = true,
+            syncStatus = SyncStatus.PENDING
+        )
+        val healthyCorrection = LedgerTransaction(
+            id = "tx_corr_ok",
+            idempotencyKey = "corr_tx_orig",
+            accountId = "acc_1",
+            type = TransactionType.CREDIT_GIVEN,
+            amountPaise = 45_000L,
+            itemDescription = "Atta (Correction)",
+            transactionDateEpochMs = 1_765_000_000_000L,
+            createdAtEpochMs = 1_765_000_010_000L,
+            isBackdated = false,
+            correctsTransactionId = "tx_orig",
+            correctionReason = "Weight fix",
+            syncStatus = SyncStatus.SYNCED
+        )
+
+        val healthySummary = FinancialCalculator.calculateAccountBalance(
+            account,
+            listOf(originalTx, healthyCorrection)
+        )
+        assertEquals(55_000L, healthySummary.netBalancePaise)
+        assertEquals(0, healthySummary.unresolvedConflictCount)
+        assertEquals(0, healthySummary.unresolvedCorrectionConflictCount)
+        assertFalse(healthySummary.requiresAuthoritativeReconciliation)
+        assertTrue(healthySummary.isBalanceAuthoritative)
+
+        val conflictedCorrection = healthyCorrection.copy(syncStatus = SyncStatus.CONFLICT)
+        val conflictedSummary = FinancialCalculator.calculateAccountBalance(
+            account,
+            listOf(originalTx, conflictedCorrection)
+        )
+        assertEquals(55_000L, conflictedSummary.netBalancePaise)
+        assertEquals(1, conflictedSummary.unresolvedConflictCount)
+        assertEquals(1, conflictedSummary.unresolvedCorrectionConflictCount)
+        assertTrue(conflictedSummary.requiresAuthoritativeReconciliation)
+        assertFalse(conflictedSummary.isBalanceAuthoritative)
     }
 
     @Test
@@ -244,7 +385,7 @@ class SyncStateMachineTest {
         val activeProfile = VerifiedMerchantProfile(
             merchantId = "m_1",
             shopName = "Sri Lakshmi Kirana",
-            preferredLanguage = "en",
+            preferredLanguage = "ENGLISH",
             accountStatus = MerchantAccountStatus.ACTIVE,
             lastSyncSeq = 0L
         )

@@ -78,6 +78,17 @@ interface LedgerRepository {
     suspend fun syncPendingQueue(): Result<com.shivapeddi.simpbook.core.domain.sync.SyncBatchSummary>
 
     /**
+     * Executes pending push synchronization under an explicit [triggerMode]:
+     * - [com.shivapeddi.simpbook.core.domain.sync.SyncTriggerMode.AUTOMATIC] enforces exponential
+     *   backoff and the 20-attempt automatic retry cap.
+     * - [com.shivapeddi.simpbook.core.domain.sync.SyncTriggerMode.MANUAL] explicitly bypasses
+     *   backoff and the automatic retry cap for user-initiated retries.
+     */
+    suspend fun syncPendingQueue(
+        triggerMode: com.shivapeddi.simpbook.core.domain.sync.SyncTriggerMode
+    ): Result<com.shivapeddi.simpbook.core.domain.sync.SyncBatchSummary> = syncPendingQueue()
+
+    /**
      * Legacy convenience wrapper over [syncPendingQueue] returning the number of backend-confirmed
      * records only when sync succeeds without unconfigured/offline/retryable failures.
      */

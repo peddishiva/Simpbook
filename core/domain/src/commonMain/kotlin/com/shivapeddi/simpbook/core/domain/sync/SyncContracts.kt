@@ -3,12 +3,24 @@ package com.shivapeddi.simpbook.core.domain.sync
 import com.shivapeddi.simpbook.core.domain.model.SyncStatus
 
 /**
- * Classification of retryable failures returned by a remote synchronization backend.
+ * Trigger mode controlling whether automatic exponential backoff and the 20-attempt
+ * automatic retry cap are enforced ([AUTOMATIC]) or explicitly bypassed by user action ([MANUAL]).
+ */
+enum class SyncTriggerMode {
+    AUTOMATIC,
+    MANUAL
+}
+
+/**
+ * Classification of retryable or blocking failures returned by a remote synchronization backend.
  */
 enum class SyncFailureReason {
     OFFLINE_OR_NETWORK,
     TIMEOUT,
     AUTHENTICATION_REQUIRED,
+    AUTHORIZATION_FORBIDDEN,
+    CLOCK_SKEW,
+    DEPENDENCY_MISSING,
     SERVER_ERROR,
     INVALID_ACKNOWLEDGEMENT,
     PERMANENT_CONFLICT,
@@ -47,19 +59,30 @@ sealed interface RemoteSyncAckResult {
      * @property wasDuplicate True when the backend recognized that this [idempotencyKey] / [entityId]
      *   was already persisted by a prior attempt and returned an idempotent acknowledgement without
      *   creating a duplicate record.
+     * @property serverSyncSeq Positive commit-ordered per-merchant `sync_seq` assigned by PostgreSQL.
+     * @property resolvedPageNumber Authoritative server `page_number` returned by
+     *   `rpc_sync_create_account` (preserved for Phase 3B-3 pull reconciliation; never applied to
+     *   local Room `pageNumber` during push).
      */
     data class Acknowledged(
         val entityId: String,
         val idempotencyKey: String,
         val serverReceiptId: String,
         val serverTimestampEpochMs: Long,
-        val wasDuplicate: Boolean = false
+        val wasDuplicate: Boolean = false,
+        val serverSyncSeq: Long? = null,
+        val resolvedPageNumber: Int? = null
     ) : RemoteSyncAckResult {
         fun isValidFor(request: RemoteSyncUploadRequest): Boolean {
-            return entityId == request.entityId &&
-                idempotencyKey == request.idempotencyKey &&
-                serverReceiptId.isNotBlank() &&
-                serverTimestampEpochMs > 0L
+            if (entityId != request.entityId) return false
+            if (idempotencyKey != request.idempotencyKey) return false
+            if (!isValidUuid(serverReceiptId)) return false
+            if (serverTimestampEpochMs <= 0L) return false
+            if (serverSyncSeq != null && serverSyncSeq <= 0L) return false
+            if (request.entityType == "ACCOUNT" && resolvedPageNumber != null && resolvedPageNumber < 1) {
+                return false
+            }
+            return true
         }
     }
 
@@ -80,7 +103,7 @@ sealed interface RemoteSyncAckResult {
     ) : RemoteSyncAckResult
 
     /**
-     * Upload failed transiently or due to auth/server/validation error.
+     * Upload failed transiently or due to auth/authorization/server/clock-skew/dependency error.
      * Local financial records must never be deleted; the queue item transitions to retryable FAILED.
      */
     data class RetryableFailure(
@@ -91,10 +114,14 @@ sealed interface RemoteSyncAckResult {
     /**
      * Server rejected the mutation with a non-retryable conflict (e.g., SQLSTATE 40901/40902/40903).
      * Local financial records are never deleted; the queue item is quarantined in [SyncStatus.CONFLICT].
+     *
+     * @property detail Optional machine-readable server detail (for SQLSTATE `40901`, the server's
+     *   winning correction transaction ID from PostgreSQL `DETAIL`).
      */
     data class PermanentConflict(
         val errorCode: String,
-        val message: String
+        val message: String,
+        val detail: String? = null
     ) : RemoteSyncAckResult
 
     /**
@@ -104,6 +131,82 @@ sealed interface RemoteSyncAckResult {
     data class OwnershipBlocked(
         val reason: String
     ) : RemoteSyncAckResult
+
+    companion object {
+        private val UUID_REGEX = Regex(
+            "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+        )
+
+        fun isValidUuid(value: String): Boolean = UUID_REGEX.matches(value.trim())
+    }
+}
+
+/**
+ * Structured representation of a quarantined conflict stored in `sync_queue.lastError`
+ * without requiring any Room schema change beyond v3.
+ */
+data class ParsedSyncConflict(
+    val errorCode: String,
+    val message: String,
+    val winningCorrectionId: String? = null
+)
+
+/**
+ * Deterministic encoder/decoder for `sync_queue.lastError` on permanent conflicts
+ * (especially SQLSTATE `40901` carrying `winning_correction_id` for Phase 3B-3 pull reconciliation).
+ */
+object SyncConflictDetailCodec {
+    private const val WINNING_CORRECTION_PREFIX = "winning_correction_id="
+
+    fun encode(
+        errorCode: String,
+        message: String,
+        winningCorrectionId: String? = null
+    ): String {
+        val cleanCode = sanitizeSegment(errorCode).ifEmpty { "CONFLICT" }
+        val cleanMessage = sanitizeSegment(message).ifEmpty { "Permanent sync conflict" }
+        val cleanWinner = winningCorrectionId?.let(::sanitizeSegment)?.takeIf { it.isNotEmpty() }
+        return if (cleanWinner != null) {
+            "$cleanCode|$cleanMessage|$WINNING_CORRECTION_PREFIX$cleanWinner"
+        } else {
+            "$cleanCode|$cleanMessage"
+        }
+    }
+
+    fun decode(lastError: String?): ParsedSyncConflict? {
+        val raw = lastError?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        val parts = raw.split('|')
+        if (parts.size < 2) return null
+        val code = parts[0].trim()
+        val message = parts[1].trim()
+        if (code.isEmpty() || message.isEmpty()) return null
+        val winner = parts.drop(2)
+            .firstOrNull { it.startsWith(WINNING_CORRECTION_PREFIX) }
+            ?.removePrefix(WINNING_CORRECTION_PREFIX)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        return ParsedSyncConflict(
+            errorCode = code,
+            message = message,
+            winningCorrectionId = winner
+        )
+    }
+
+    /**
+     * Extracts a winning correction identifier from a PostgreSQL `DETAIL` string (for example
+     * `winning_correction_id=tx_corr_99` or `existing_correction_id=tx_corr_99`).
+     */
+    fun extractWinningCorrectionId(rawDetail: String?): String? {
+        val text = rawDetail?.trim().orEmpty()
+        if (text.isEmpty()) return null
+        val regex = Regex("""(?:winning_correction_id|existing_correction_id|correction_id)\s*=\s*([^\s,;|]+)""", RegexOption.IGNORE_CASE)
+        val match = regex.find(text)?.groupValues?.getOrNull(1)?.trim()
+        return match?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun sanitizeSegment(raw: String): String =
+        raw.replace('|', '/').replace('\n', ' ').replace('\r', ' ').trim()
 }
 
 /**
@@ -222,7 +325,9 @@ object SyncStateMachine {
                     newRetryCount = safeRetryCount + 1,
                     shouldPersistUpdate = true,
                     shouldHaltBatch = result.reason == SyncFailureReason.AUTHENTICATION_REQUIRED ||
-                        result.reason == SyncFailureReason.MERCHANT_NOT_ACTIVE,
+                        result.reason == SyncFailureReason.AUTHORIZATION_FORBIDDEN ||
+                        result.reason == SyncFailureReason.MERCHANT_NOT_ACTIVE ||
+                        result.reason == SyncFailureReason.TIMEOUT,
                     wasAcknowledged = false,
                     wasDuplicateAck = false,
                     failureReason = result.reason
@@ -270,7 +375,9 @@ data class SyncBatchSummary(
     val lastFailureReason: SyncFailureReason? = null,
     val message: String,
     val conflictCount: Int = 0,
-    val ownershipBlocked: Boolean = false
+    val ownershipBlocked: Boolean = false,
+    val deferredCount: Int = 0,
+    val cappedRetryCount: Int = 0
 ) {
     val isFullySynced: Boolean
         get() = backendConfigured &&

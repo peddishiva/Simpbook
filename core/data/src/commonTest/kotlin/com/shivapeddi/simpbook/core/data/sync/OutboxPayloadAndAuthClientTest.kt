@@ -326,14 +326,14 @@ class OutboxPayloadAndAuthClientTest {
 
             val reqBody = request.body.toByteArray().decodeToString()
             assertTrue(reqBody.contains("\"p_shop_name\":\"Sri Lakshmi Kirana\""))
-            assertTrue(reqBody.contains("\"p_preferred_language\":\"te\""))
+            assertTrue(reqBody.contains("\"p_preferred_language\":\"TELUGU\""))
 
             when (callCount) {
                 1 -> respond(
                     content = """[{
                         "merchant_id": "11111111-1111-1111-1111-111111111111",
                         "shop_name": "Sri Lakshmi Kirana",
-                        "preferred_language": "te",
+                        "preferred_language": "TELUGU",
                         "account_status": "ACTIVE",
                         "last_sync_seq": 42
                     }]""",
@@ -344,7 +344,7 @@ class OutboxPayloadAndAuthClientTest {
                     content = """{
                         "merchant_id": "11111111-1111-1111-1111-111111111111",
                         "shop_name": "Sri Lakshmi Kirana",
-                        "preferred_language": "te",
+                        "preferred_language": "TELUGU",
                         "account_status": "PENDING_DELETION",
                         "last_sync_seq": 43
                     }""",
@@ -364,19 +364,26 @@ class OutboxPayloadAndAuthClientTest {
             httpClient = HttpClient(engine)
         )
 
+        assertEquals("ENGLISH", SupabaseMerchantBootstrapClient.normalizeLanguage("en"))
+        assertEquals("HINDI", SupabaseMerchantBootstrapClient.normalizeLanguage("hi"))
+        assertEquals("TELUGU", SupabaseMerchantBootstrapClient.normalizeLanguage("te"))
+        assertEquals("HINDI", SupabaseMerchantBootstrapClient.normalizeLanguage("HINDI"))
+        assertEquals("ENGLISH", SupabaseMerchantBootstrapClient.normalizeLanguage("unknown"))
+
         val profile1 = client.bootstrapMerchant(
             accessToken = "jwt_valid_token",
             shopName = "Sri Lakshmi Kirana",
             preferredLanguage = "TE"
         ).getOrThrow()
         assertEquals("11111111-1111-1111-1111-111111111111", profile1.merchantId)
+        assertEquals("TELUGU", profile1.preferredLanguage)
         assertEquals(MerchantAccountStatus.ACTIVE, profile1.accountStatus)
         assertEquals(42L, profile1.lastSyncSeq)
 
         val profile2 = client.bootstrapMerchant(
             accessToken = "jwt_valid_token",
             shopName = "Sri Lakshmi Kirana",
-            preferredLanguage = "te"
+            preferredLanguage = "telugu"
         ).getOrThrow()
         assertEquals(MerchantAccountStatus.PENDING_DELETION, profile2.accountStatus)
         assertEquals(43L, profile2.lastSyncSeq)

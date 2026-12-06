@@ -4,6 +4,7 @@ import com.shivapeddi.simpbook.core.domain.model.AccountBalanceSummary
 import com.shivapeddi.simpbook.core.domain.model.AccountType
 import com.shivapeddi.simpbook.core.domain.model.LedgerAccount
 import com.shivapeddi.simpbook.core.domain.model.LedgerTransaction
+import com.shivapeddi.simpbook.core.domain.model.SyncStatus
 import com.shivapeddi.simpbook.core.domain.model.TransactionType
 import kotlin.math.abs
 
@@ -176,10 +177,18 @@ object FinancialCalculator {
         var reductionsPaise = 0L
         var activeCount = 0
         var correctionCount = 0
+        var unresolvedConflictCount = 0
+        var unresolvedCorrectionConflictCount = 0
 
         for (tx in transactions) {
             if (tx.correctsTransactionId != null) {
                 correctionCount++
+            }
+            if (tx.syncStatus == SyncStatus.CONFLICT) {
+                unresolvedConflictCount++
+                if (tx.correctsTransactionId != null) {
+                    unresolvedCorrectionConflictCount++
+                }
             }
             if (!tx.isReversedByCorrection) {
                 activeCount++
@@ -201,7 +210,9 @@ object FinancialCalculator {
             totalReductionsPaise = reductionsPaise,
             netBalancePaise = netBalancePaise,
             activeTransactionCount = activeCount,
-            correctionCount = correctionCount
+            correctionCount = correctionCount,
+            unresolvedConflictCount = unresolvedConflictCount,
+            unresolvedCorrectionConflictCount = unresolvedCorrectionConflictCount
         )
     }
 

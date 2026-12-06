@@ -3,11 +3,14 @@ package com.example.core.data.repository
 import com.example.core.data.local.AccountEntity
 import com.example.core.data.local.AuditLogEntity
 import com.example.core.data.local.SimpbookDao
+import com.example.core.data.local.SimpbookSyncPersistenceDao
 import com.example.core.data.local.SyncQueueEntity
 import com.example.core.data.local.TransactionEntity
 import com.shivapeddi.simpbook.core.data.sync.AccountOutboxPayloadV2
 import com.shivapeddi.simpbook.core.data.sync.CorrectionOutboxPayloadV2
 import com.shivapeddi.simpbook.core.data.sync.OutboxPayloadCodec
+import com.shivapeddi.simpbook.core.data.sync.RetryEligibility
+import com.shivapeddi.simpbook.core.data.sync.SyncBackoffPolicy
 import com.shivapeddi.simpbook.core.data.sync.TransactionOutboxPayloadV2
 import com.shivapeddi.simpbook.core.domain.finance.FinancialCalculator
 import com.shivapeddi.simpbook.core.domain.model.AccountType
@@ -22,11 +25,14 @@ import com.shivapeddi.simpbook.core.domain.sync.RemoteSyncAckResult
 import com.shivapeddi.simpbook.core.domain.sync.RemoteSyncGateway
 import com.shivapeddi.simpbook.core.domain.sync.RemoteSyncUploadRequest
 import com.shivapeddi.simpbook.core.domain.sync.SyncBatchSummary
+import com.shivapeddi.simpbook.core.domain.sync.SyncConflictDetailCodec
 import com.shivapeddi.simpbook.core.domain.sync.SyncFailureReason
 import com.shivapeddi.simpbook.core.domain.sync.SyncStateMachine
+import com.shivapeddi.simpbook.core.domain.sync.SyncTriggerMode
 import com.shivapeddi.simpbook.core.domain.sync.UnconfiguredRemoteSyncGateway
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -40,7 +46,8 @@ import java.util.UUID
 class LedgerRepositoryImpl(
     private val dao: SimpbookDao,
     private val remoteSyncGateway: RemoteSyncGateway = UnconfiguredRemoteSyncGateway(),
-    private val clock: () -> Long = { System.currentTimeMillis() }
+    private val clock: () -> Long = { System.currentTimeMillis() },
+    private val syncPersistenceDao: SimpbookSyncPersistenceDao? = null
 ) : LedgerRepository {
 
     private val syncMutex = Mutex()
@@ -493,13 +500,15 @@ class LedgerRepositoryImpl(
         return upgradedCount
     }
 
-    override suspend fun syncPendingQueue(): Result<SyncBatchSummary> {
+    override suspend fun syncPendingQueue(): Result<SyncBatchSummary> =
+        syncPendingQueue(SyncTriggerMode.MANUAL)
+
+    override suspend fun syncPendingQueue(triggerMode: SyncTriggerMode): Result<SyncBatchSummary> {
         return try {
             syncMutex.withLock {
-                val pending = dao.getPendingSyncQueue()
-
                 // Never fabricate SYNCED status when no remote backend is configured.
                 if (!remoteSyncGateway.isConfigured) {
+                    val pending = dao.getPendingSyncQueue()
                     return@withLock Result.success(
                         SyncBatchSummary(
                             backendConfigured = false,
@@ -519,6 +528,10 @@ class LedgerRepositoryImpl(
                     )
                 }
 
+                // Upgrade any legacy pre-v3 pending outbox rows before pushing.
+                hydrateLegacyOutboxPayloads()
+
+                val pending = dao.getPendingSyncQueue()
                 if (pending.isEmpty()) {
                     return@withLock Result.success(
                         SyncBatchSummary(
@@ -543,12 +556,36 @@ class LedgerRepositoryImpl(
                 var duplicateAcknowledgedCount = 0
                 var failedRetryableCount = 0
                 var conflictCount = 0
+                var deferredCount = 0
+                var cappedRetryCount = 0
                 var lastFailureReason: SyncFailureReason? = null
                 var lastFailureMessage: String? = null
 
                 for (item in pending) {
                     val currentStatus = SyncStatus.entries.firstOrNull { it.name == item.status }
                         ?: SyncStatus.PENDING
+
+                    // 1. Exponential backoff & 20-attempt automatic retry cap (MANUAL bypasses both).
+                    when (
+                        SyncBackoffPolicy.evaluate(
+                            status = currentStatus,
+                            retryCount = item.retryCount,
+                            lastAttemptEpochMs = item.lastAttemptEpochMs,
+                            nowEpochMs = clock(),
+                            triggerMode = triggerMode
+                        )
+                    ) {
+                        RetryEligibility.AUTOMATIC_CAP_REACHED -> {
+                            cappedRetryCount++
+                            continue
+                        }
+                        RetryEligibility.BACKOFF_DEFERRED -> {
+                            deferredCount++
+                            continue
+                        }
+                        RetryEligibility.ELIGIBLE -> Unit
+                    }
+
                     val request = RemoteSyncUploadRequest(
                         queueEntryId = item.id,
                         entityType = item.entityType,
@@ -559,15 +596,44 @@ class LedgerRepositoryImpl(
                         createdAtEpochMs = item.createdAtEpochMs
                     )
 
-                    val ackResult = try {
-                        remoteSyncGateway.upload(request)
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (e: Exception) {
-                        RemoteSyncAckResult.RetryableFailure(
-                            reason = SyncFailureReason.UNKNOWN_ERROR,
-                            message = e.message ?: "Unexpected sync upload failure."
-                        )
+                    // 2. Strict positive-evidence parent dependency gate (Final Correction #2).
+                    val parentCheck = evaluateParentDependencies(item)
+                    val ackResult: RemoteSyncAckResult = when (parentCheck) {
+                        is ParentDependencyState.Deferred -> {
+                            deferredCount++
+                            continue
+                        }
+                        is ParentDependencyState.MissingLocalParent -> {
+                            RemoteSyncAckResult.PermanentConflict(
+                                errorCode = "MISSING_LOCAL_PARENT",
+                                message = parentCheck.reason
+                            )
+                        }
+                        ParentDependencyState.Ready -> {
+                            val rawOutcome = try {
+                                remoteSyncGateway.upload(request)
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (e: Exception) {
+                                RemoteSyncAckResult.RetryableFailure(
+                                    reason = SyncFailureReason.UNKNOWN_ERROR,
+                                    message = e.message ?: "Unexpected sync upload failure."
+                                )
+                            }
+                            // Final Correction #4 (P0002 default): retry if referenced parent exists
+                            // locally; permanent conflict ONLY if genuinely absent locally.
+                            if (rawOutcome is RemoteSyncAckResult.RetryableFailure &&
+                                rawOutcome.reason == SyncFailureReason.DEPENDENCY_MISSING &&
+                                !hasAllReferencedLocalParents(item)
+                            ) {
+                                RemoteSyncAckResult.PermanentConflict(
+                                    errorCode = "P0002",
+                                    message = rawOutcome.message
+                                )
+                            } else {
+                                rawOutcome
+                            }
+                        }
                     }
 
                     val transition = SyncStateMachine.evaluateOutcome(
@@ -579,6 +645,7 @@ class LedgerRepositoryImpl(
 
                     var persistedError: String? = null
                     var persistedReceiptId: String? = null
+                    var persistedServerSyncSeq: Long? = null
 
                     when (ackResult) {
                         is RemoteSyncAckResult.BackendNotConfigured -> {
@@ -595,6 +662,7 @@ class LedgerRepositoryImpl(
                             if (transition.wasAcknowledged) {
                                 acknowledgedCount++
                                 persistedReceiptId = ackResult.serverReceiptId
+                                persistedServerSyncSeq = ackResult.serverSyncSeq
                                 persistedError = null
                                 if (transition.wasDuplicateAck) {
                                     duplicateAcknowledgedCount++
@@ -617,8 +685,12 @@ class LedgerRepositoryImpl(
                             attemptedCount++
                             conflictCount++
                             lastFailureReason = SyncFailureReason.PERMANENT_CONFLICT
-                            lastFailureMessage = "${ackResult.errorCode}: ${ackResult.message}"
-                            persistedError = lastFailureMessage
+                            persistedError = SyncConflictDetailCodec.encode(
+                                errorCode = ackResult.errorCode,
+                                message = ackResult.message,
+                                winningCorrectionId = SyncConflictDetailCodec.extractWinningCorrectionId(ackResult.detail)
+                            )
+                            lastFailureMessage = persistedError
                         }
                         is RemoteSyncAckResult.OwnershipBlocked -> {
                             ownershipBlocked = true
@@ -633,17 +705,33 @@ class LedgerRepositoryImpl(
                             entityType = item.entityType,
                             payloadJson = item.payloadJson
                         )
-                        dao.applySyncOutcomeTransactional(
-                            queueEntryId = item.id,
-                            entityType = item.entityType,
-                            entityId = item.entityId,
-                            relatedTransactionId = relatedTransactionId,
-                            newStatus = transition.newStatus.name,
-                            retryCount = transition.newRetryCount,
-                            lastAttemptEpochMs = now,
-                            lastError = persistedError,
-                            serverReceiptId = persistedReceiptId
-                        )
+                        val persistenceDao = syncPersistenceDao
+                        if (persistenceDao != null) {
+                            persistenceDao.applyPushOutcomeTransactional(
+                                queueEntryId = item.id,
+                                entityType = item.entityType,
+                                entityId = item.entityId,
+                                relatedTransactionId = relatedTransactionId,
+                                newStatus = transition.newStatus.name,
+                                retryCount = transition.newRetryCount,
+                                lastAttemptEpochMs = now,
+                                lastError = persistedError,
+                                serverReceiptId = persistedReceiptId,
+                                serverSyncSeq = persistedServerSyncSeq
+                            )
+                        } else {
+                            dao.applySyncOutcomeTransactional(
+                                queueEntryId = item.id,
+                                entityType = item.entityType,
+                                entityId = item.entityId,
+                                relatedTransactionId = relatedTransactionId,
+                                newStatus = transition.newStatus.name,
+                                retryCount = transition.newRetryCount,
+                                lastAttemptEpochMs = now,
+                                lastError = persistedError,
+                                serverReceiptId = persistedReceiptId
+                            )
+                        }
                     }
 
                     if (transition.shouldHaltBatch) {
@@ -672,6 +760,9 @@ class LedgerRepositoryImpl(
                         val detail = lastFailureMessage?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
                         "Confirmed $acknowledgedCount record(s); $failedRetryableCount failed and remain queued for safe retry$detail."
                     }
+                    cappedRetryCount > 0 || deferredCount > 0 -> {
+                        "Confirmed $acknowledgedCount record(s); $deferredCount deferred and $cappedRetryCount awaiting manual retry."
+                    }
                     else -> {
                         "Backend confirmed $acknowledgedCount ledger record(s)."
                     }
@@ -689,7 +780,9 @@ class LedgerRepositoryImpl(
                         lastFailureReason = lastFailureReason,
                         message = summaryMessage,
                         conflictCount = conflictCount,
-                        ownershipBlocked = ownershipBlocked
+                        ownershipBlocked = ownershipBlocked,
+                        deferredCount = deferredCount,
+                        cappedRetryCount = cappedRetryCount
                     )
                 )
             }
@@ -708,7 +801,9 @@ class LedgerRepositoryImpl(
                     !summary.isOffline &&
                     !summary.ownershipBlocked &&
                     summary.failedRetryableCount == 0 &&
-                    summary.conflictCount == 0
+                    summary.conflictCount == 0 &&
+                    summary.deferredCount == 0 &&
+                    summary.cappedRetryCount == 0
                 ) {
                     Result.success(summary.acknowledgedCount)
                 } else {
@@ -717,6 +812,149 @@ class LedgerRepositoryImpl(
             },
             onFailure = { Result.failure(it) }
         )
+    }
+
+    private sealed interface ParentDependencyState {
+        data object Ready : ParentDependencyState
+        data class Deferred(val reason: String) : ParentDependencyState
+        data class MissingLocalParent(val reason: String) : ParentDependencyState
+    }
+
+    private suspend fun evaluateParentDependencies(item: SyncQueueEntity): ParentDependencyState {
+        return when (item.entityType) {
+            "ACCOUNT" -> ParentDependencyState.Ready
+
+            "TRANSACTION" -> {
+                val accountId = OutboxPayloadCodec.decodeTransaction(item.payloadJson)
+                    .getOrNull()?.accountId
+                    ?: dao.getTransactionById(item.entityId)?.accountId
+                    ?: return ParentDependencyState.MissingLocalParent(
+                        "Transaction '${item.entityId}' has no resolvable local parent account."
+                    )
+                checkAccountParentSynced(accountId)
+            }
+
+            "TRANSACTION_CORRECTION" -> {
+                val decoded = OutboxPayloadCodec.decodeCorrection(item.payloadJson).getOrNull()
+                val localCorr = if (decoded == null) dao.getTransactionById(item.entityId) else null
+                val accountId = decoded?.accountId ?: localCorr?.accountId
+                    ?: return ParentDependencyState.MissingLocalParent(
+                        "Correction '${item.entityId}' has no resolvable local parent account."
+                    )
+                val originalTxId = decoded?.originalTransactionId
+                    ?: localCorr?.correctsTransactionId
+                    ?: OutboxPayloadCodec.extractOriginalTransactionIdOrNull(item.payloadJson)
+                    ?: return ParentDependencyState.MissingLocalParent(
+                        "Correction '${item.entityId}' has no resolvable original transaction."
+                    )
+
+                val accountState = checkAccountParentSynced(accountId)
+                if (accountState !is ParentDependencyState.Ready) {
+                    return accountState
+                }
+                checkTransactionParentSynced(originalTxId)
+            }
+
+            else -> ParentDependencyState.Ready
+        }
+    }
+
+    /**
+     * Verifies BOTH local existence AND positive server-sync evidence for a parent account.
+     * Never allows a child record to push merely because the parent's queue row is absent.
+     */
+    private suspend fun checkAccountParentSynced(accountId: String): ParentDependencyState {
+        val account = dao.getAccountById(accountId)
+            ?: return ParentDependencyState.MissingLocalParent(
+                "Parent account '$accountId' does not exist locally."
+            )
+        val parentQueue = findQueueEntry(entityType = "ACCOUNT", entityId = accountId)
+        if (parentQueue != null && parentQueue.status != SyncStatus.SYNCED.name) {
+            return ParentDependencyState.Deferred(
+                "Parent account '$accountId' is ${parentQueue.status}."
+            )
+        }
+        val hasPositiveSyncEvidence =
+            (parentQueue != null &&
+                parentQueue.status == SyncStatus.SYNCED.name &&
+                !parentQueue.serverReceiptId.isNullOrBlank()) ||
+                (account.serverSyncSeq != null && account.serverSyncSeq > 0L) ||
+                account.syncStatus == SyncStatus.SYNCED.name
+
+        return if (hasPositiveSyncEvidence) {
+            ParentDependencyState.Ready
+        } else {
+            ParentDependencyState.Deferred(
+                "Parent account '$accountId' has no verified server synchronization evidence."
+            )
+        }
+    }
+
+    /**
+     * Verifies BOTH local existence AND positive server-sync evidence for an original transaction
+     * referenced by a `TRANSACTION_CORRECTION`.
+     *
+     * Note: creating a local correction transitions the original row's `syncStatus` to `'PENDING'`
+     * via `markTransactionReversed`, so positive evidence includes a `SYNCED` queue entry with a
+     * non-blank `serverReceiptId` OR a positive `serverSyncSeq` on the original transaction row.
+     */
+    private suspend fun checkTransactionParentSynced(transactionId: String): ParentDependencyState {
+        val originalTx = dao.getTransactionById(transactionId)
+            ?: return ParentDependencyState.MissingLocalParent(
+                "Original transaction '$transactionId' does not exist locally."
+            )
+        val parentQueue = findQueueEntry(entityType = "TRANSACTION", entityId = transactionId)
+        if (parentQueue != null && parentQueue.status != SyncStatus.SYNCED.name) {
+            return ParentDependencyState.Deferred(
+                "Original transaction '$transactionId' is ${parentQueue.status}."
+            )
+        }
+        val hasPositiveSyncEvidence =
+            (parentQueue != null &&
+                parentQueue.status == SyncStatus.SYNCED.name &&
+                !parentQueue.serverReceiptId.isNullOrBlank()) ||
+                (originalTx.serverSyncSeq != null && originalTx.serverSyncSeq > 0L) ||
+                originalTx.syncStatus == SyncStatus.SYNCED.name
+
+        return if (hasPositiveSyncEvidence) {
+            ParentDependencyState.Ready
+        } else {
+            ParentDependencyState.Deferred(
+                "Original transaction '$transactionId' has no verified server synchronization evidence."
+            )
+        }
+    }
+
+    private suspend fun hasAllReferencedLocalParents(item: SyncQueueEntity): Boolean {
+        return when (item.entityType) {
+            "TRANSACTION" -> {
+                val accountId = OutboxPayloadCodec.decodeTransaction(item.payloadJson)
+                    .getOrNull()?.accountId
+                    ?: dao.getTransactionById(item.entityId)?.accountId
+                    ?: return false
+                dao.getAccountById(accountId) != null
+            }
+            "TRANSACTION_CORRECTION" -> {
+                val decoded = OutboxPayloadCodec.decodeCorrection(item.payloadJson).getOrNull()
+                val localCorr = if (decoded == null) dao.getTransactionById(item.entityId) else null
+                val accountId = decoded?.accountId ?: localCorr?.accountId ?: return false
+                val originalTxId = decoded?.originalTransactionId
+                    ?: localCorr?.correctsTransactionId
+                    ?: OutboxPayloadCodec.extractOriginalTransactionIdOrNull(item.payloadJson)
+                    ?: return false
+                dao.getAccountById(accountId) != null && dao.getTransactionById(originalTxId) != null
+            }
+            else -> true
+        }
+    }
+
+    private suspend fun findQueueEntry(entityType: String, entityId: String): SyncQueueEntity? {
+        val persistenceDao = syncPersistenceDao
+        if (persistenceDao != null) {
+            return persistenceDao.getSyncQueueEntryForEntity(entityType = entityType, entityId = entityId)
+        }
+        return dao.observeSyncQueue().first()
+            .firstOrNull { it.entityType == entityType && it.entityId == entityId }
     }
 
     private fun extractRelatedTransactionId(entityType: String, payloadJson: String): String? {

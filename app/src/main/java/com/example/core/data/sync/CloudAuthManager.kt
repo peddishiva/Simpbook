@@ -1,6 +1,7 @@
 package com.example.core.data.sync
 
 import com.example.core.data.local.SimpbookDao
+import com.example.core.data.local.SimpbookSyncPersistenceDao
 import com.example.core.data.local.SyncMetadataEntity
 import com.shivapeddi.simpbook.core.domain.sync.CloudAuthError
 import com.shivapeddi.simpbook.core.domain.sync.CloudAuthException
@@ -27,7 +28,8 @@ import kotlinx.coroutines.sync.withLock
  * so an already-linked local ledger can NEVER be silently re-bound to a different merchant.
  */
 class RoomSyncMetadataStore(
-    private val dao: SimpbookDao
+    private val dao: SimpbookDao,
+    private val syncPersistenceDao: SimpbookSyncPersistenceDao? = null
 ) : SyncMetadataStore {
 
     private suspend fun ensureRowExists() {
@@ -82,6 +84,11 @@ class RoomSyncMetadataStore(
         ensureRowExists()
         dao.updateSyncBlockedReason(reason)
     }
+
+    override suspend fun recordLastPushEpochMs(pushEpochMs: Long) {
+        ensureRowExists()
+        syncPersistenceDao?.updateLastPushEpochMs(pushEpochMs)
+    }
 }
 
 /**
@@ -112,6 +119,10 @@ class CloudAuthManager(
 ) {
     private val refreshMutex = Mutex()
     private val stateMutex = Mutex()
+    @Volatile
+    private var lastBootstrapShopName: String = DEFAULT_BOOTSTRAP_SHOP_NAME
+    @Volatile
+    private var lastBootstrapLanguage: String = DEFAULT_BOOTSTRAP_LANGUAGE
 
     private val _ownershipState = MutableStateFlow<MerchantOwnershipState>(
         MerchantOwnershipState.Unauthenticated
@@ -192,9 +203,17 @@ class CloudAuthManager(
      */
     suspend fun verifyAndEvaluateMerchantOwnership(
         shopName: String,
-        preferredLanguage: String
+        preferredLanguage: String,
+        forceTokenRefresh: Boolean = false
     ): Result<MerchantOwnershipState> {
-        val accessToken = getValidAccessToken().getOrElse { return Result.failure(it) }
+        if (shopName.isNotBlank()) {
+            lastBootstrapShopName = shopName.trim()
+        }
+        if (preferredLanguage.isNotBlank()) {
+            lastBootstrapLanguage = preferredLanguage.trim()
+        }
+        val accessToken = getValidAccessToken(forceRefresh = forceTokenRefresh)
+            .getOrElse { return Result.failure(it) }
         val session = when (val read = sessionStore.readSession()) {
             is CloudSessionReadResult.Present -> read.session
             CloudSessionReadResult.Empty -> {
@@ -283,6 +302,33 @@ class CloudAuthManager(
             _ownershipState.value = evaluatedState
         }
         return Result.success(evaluatedState)
+    }
+
+    /**
+     * Re-verifies merchant ownership and server account status during push synchronization
+     * (for example, when disambiguating SQLSTATE `28000` or handling `ACTIVE_MERCHANT_NOT_FOUND`).
+     * Never silently re-binds a ledger or mutates local financial data.
+     */
+    suspend fun reverifyMerchantOwnershipForPush(
+        forceTokenRefresh: Boolean = false
+    ): Result<MerchantOwnershipState> {
+        val current = _ownershipState.value
+        val shopName = when (current) {
+            is MerchantOwnershipState.VerifiedMatch -> current.verifiedMerchant.shopName
+            is MerchantOwnershipState.RequiresFirstBindConfirmation -> current.verifiedMerchant.shopName
+            else -> lastBootstrapShopName
+        }.ifBlank { DEFAULT_BOOTSTRAP_SHOP_NAME }
+        val preferredLanguage = when (current) {
+            is MerchantOwnershipState.VerifiedMatch -> current.verifiedMerchant.preferredLanguage
+            is MerchantOwnershipState.RequiresFirstBindConfirmation -> current.verifiedMerchant.preferredLanguage
+            else -> lastBootstrapLanguage
+        }.ifBlank { DEFAULT_BOOTSTRAP_LANGUAGE }
+
+        return verifyAndEvaluateMerchantOwnership(
+            shopName = shopName,
+            preferredLanguage = preferredLanguage,
+            forceTokenRefresh = forceTokenRefresh
+        )
     }
 
     /**
@@ -446,5 +492,10 @@ class CloudAuthManager(
             _ownershipState.value = MerchantOwnershipState.Unauthenticated
         }
         return Result.success(Unit)
+    }
+
+    companion object {
+        private const val DEFAULT_BOOTSTRAP_SHOP_NAME = "My Kirana Store"
+        private const val DEFAULT_BOOTSTRAP_LANGUAGE = "ENGLISH"
     }
 }

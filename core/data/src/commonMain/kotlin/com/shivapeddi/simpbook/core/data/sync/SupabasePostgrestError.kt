@@ -46,12 +46,24 @@ sealed interface SupabaseClassifiedError {
     data class PermanentConflict(
         override val httpStatus: Int,
         val sqlState: String,
-        override val message: String
+        override val message: String,
+        val detail: String? = null
     ) : SupabaseClassifiedError {
         override val errorCode: String = sqlState
     }
 
     data class AuthenticationRequired(
+        override val httpStatus: Int,
+        override val errorCode: String?,
+        override val message: String
+    ) : SupabaseClassifiedError
+
+    /**
+     * SQLSTATE `28000` where the server message does not unambiguously identify either
+     * an expired/missing JWT (`UNAUTHENTICATED`) or an inactive merchant (`ACTIVE_MERCHANT_NOT_FOUND`).
+     * Callers MUST fail closed and re-verify merchant ownership before deciding next action.
+     */
+    data class AmbiguousAuthOrMerchant(
         override val httpStatus: Int,
         override val errorCode: String?,
         override val message: String
@@ -69,7 +81,31 @@ sealed interface SupabaseClassifiedError {
         override val message: String
     ) : SupabaseClassifiedError
 
+    /**
+     * Authorization failure (HTTP 403 or non-merchant-status SQLSTATE 42501).
+     * Never treated as an expired token and MUST NOT trigger blind token refresh.
+     */
     data class Forbidden(
+        override val httpStatus: Int,
+        override val errorCode: String?,
+        override val message: String
+    ) : SupabaseClassifiedError
+
+    /**
+     * SQLSTATE `22023` specifically caused by `INVALID_TRANSACTION_DATE` (future device clock skew).
+     * Retryable with backoff while preserving the immutable outbox payload.
+     */
+    data class ClockSkew(
+        override val httpStatus: Int,
+        override val errorCode: String?,
+        override val message: String
+    ) : SupabaseClassifiedError
+
+    /**
+     * SQLSTATE `P0002` (`ACCOUNT_NOT_FOUND` or `ORIGINAL_TRANSACTION_NOT_FOUND`).
+     * Retryable when parent exists locally; permanent conflict only when parent is genuinely absent locally.
+     */
+    data class DependencyMissing(
         override val httpStatus: Int,
         override val errorCode: String?,
         override val message: String
@@ -103,8 +139,11 @@ sealed interface SupabaseClassifiedError {
         is InvalidOtp -> CloudAuthError.InvalidOtp
         is AuthenticationRequired -> CloudAuthError.SessionExpired
         is MerchantNotActive -> CloudAuthError.MerchantNotActive(errorCode ?: "NOT_ACTIVE")
+        is AmbiguousAuthOrMerchant,
         is PermanentConflict,
         is Forbidden,
+        is ClockSkew,
+        is DependencyMissing,
         is ValidationError,
         is RateLimited,
         is TransientServerError,
@@ -117,9 +156,11 @@ sealed interface SupabaseClassifiedError {
     fun toSyncAckResult(): RemoteSyncAckResult = when (this) {
         is PermanentConflict -> RemoteSyncAckResult.PermanentConflict(
             errorCode = sqlState,
-            message = message
+            message = message,
+            detail = detail
         )
-        is AuthenticationRequired -> RemoteSyncAckResult.RetryableFailure(
+        is AuthenticationRequired,
+        is AmbiguousAuthOrMerchant -> RemoteSyncAckResult.RetryableFailure(
             reason = SyncFailureReason.AUTHENTICATION_REQUIRED,
             message = message
         )
@@ -127,12 +168,20 @@ sealed interface SupabaseClassifiedError {
             reason = SyncFailureReason.MERCHANT_NOT_ACTIVE,
             message = message
         )
-        is ValidationError -> RemoteSyncAckResult.PermanentConflict(
-            errorCode = errorCode ?: "VALIDATION_ERROR",
+        is Forbidden -> RemoteSyncAckResult.RetryableFailure(
+            reason = SyncFailureReason.AUTHORIZATION_FORBIDDEN,
             message = message
         )
-        is Forbidden -> RemoteSyncAckResult.RetryableFailure(
-            reason = SyncFailureReason.AUTHENTICATION_REQUIRED,
+        is ClockSkew -> RemoteSyncAckResult.RetryableFailure(
+            reason = SyncFailureReason.CLOCK_SKEW,
+            message = message
+        )
+        is DependencyMissing -> RemoteSyncAckResult.RetryableFailure(
+            reason = SyncFailureReason.DEPENDENCY_MISSING,
+            message = message
+        )
+        is ValidationError -> RemoteSyncAckResult.PermanentConflict(
+            errorCode = errorCode ?: "VALIDATION_ERROR",
             message = message
         )
         is RateLimited,
@@ -154,8 +203,7 @@ sealed interface SupabaseClassifiedError {
 object SupabasePostgrestErrorParser {
 
     private val PERMANENT_CONFLICT_SQLSTATES = setOf("40901", "40902", "40903")
-    private val AUTH_CODES = setOf(
-        "28000",
+    private val EXPLICIT_AUTH_CODES = setOf(
         "PGRST301",
         "PGRST302",
         "PGRST303",
@@ -172,6 +220,7 @@ object SupabasePostgrestErrorParser {
         "token_expired"
     )
     private val VALIDATION_SQLSTATES = setOf("22023", "23514", "22P02", "23502")
+    private val TRANSIENT_PG_SQLSTATES = setOf("55P03", "40001", "40P01", "57014")
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -184,19 +233,50 @@ object SupabasePostgrestErrorParser {
         }.getOrNull()
 
         val code = parsed?.primaryCode()?.trim()
+        val detail = parsed?.details?.trim()?.takeIf { it.isNotEmpty() }
         val message = parsed?.primaryMessage()
             ?: rawBody.trim().take(200).ifEmpty { "HTTP $httpStatus" }
         val lowerCode = code?.lowercase().orEmpty()
         val lowerMessage = message.lowercase()
 
+        // 1. Permanent financial/idempotency conflicts (40901, 40902, 40903)
         if (code in PERMANENT_CONFLICT_SQLSTATES) {
             return SupabaseClassifiedError.PermanentConflict(
                 httpStatus = httpStatus,
                 sqlState = code!!,
+                message = message,
+                detail = detail
+            )
+        }
+
+        // 2. Disambiguate SQLSTATE 28000 (UNAUTHENTICATED vs ACTIVE_MERCHANT_NOT_FOUND vs ambiguous)
+        if (code == "28000") {
+            if (lowerMessage.contains("active_merchant_not_found")) {
+                return SupabaseClassifiedError.MerchantNotActive(
+                    httpStatus = httpStatus,
+                    errorCode = code,
+                    message = message
+                )
+            }
+            if (lowerMessage.contains("unauthenticated") ||
+                lowerMessage.contains("jwt") ||
+                lowerMessage.contains("expired") ||
+                lowerMessage.contains("invalid token")
+            ) {
+                return SupabaseClassifiedError.AuthenticationRequired(
+                    httpStatus = httpStatus,
+                    errorCode = code,
+                    message = message
+                )
+            }
+            return SupabaseClassifiedError.AmbiguousAuthOrMerchant(
+                httpStatus = httpStatus,
+                errorCode = code,
                 message = message
             )
         }
 
+        // 3. Explicit non-active merchant via RLS / trigger (42501)
         if (code == "42501" && (
                 lowerMessage.contains("merchant_not_active") ||
                     lowerMessage.contains("not active") ||
@@ -211,6 +291,7 @@ object SupabasePostgrestErrorParser {
             )
         }
 
+        // 4. OTP verification failures (GoTrue)
         if (lowerCode in OTP_CODES ||
             (httpStatus in 400..403 && (
                 lowerMessage.contains("otp") ||
@@ -225,7 +306,8 @@ object SupabasePostgrestErrorParser {
             )
         }
 
-        if (httpStatus == 401 || code in AUTH_CODES || lowerCode in AUTH_CODES) {
+        // 5. Explicit authentication failures (HTTP 401 or explicit JWT/session error codes)
+        if (httpStatus == 401 || code in EXPLICIT_AUTH_CODES || lowerCode in EXPLICIT_AUTH_CODES) {
             return SupabaseClassifiedError.AuthenticationRequired(
                 httpStatus = httpStatus,
                 errorCode = code,
@@ -233,6 +315,7 @@ object SupabasePostgrestErrorParser {
             )
         }
 
+        // 6. Generic HTTP 403 / 42501 authorization failure (never treated as auth token expiry)
         if (httpStatus == 403 || code == "42501") {
             return SupabaseClassifiedError.Forbidden(
                 httpStatus = httpStatus,
@@ -241,6 +324,34 @@ object SupabasePostgrestErrorParser {
             )
         }
 
+        // 7. Missing parent dependency (SQLSTATE P0002)
+        if (code == "P0002") {
+            return SupabaseClassifiedError.DependencyMissing(
+                httpStatus = httpStatus,
+                errorCode = code,
+                message = message
+            )
+        }
+
+        // 8. Transient PostgreSQL lock/serialization/deadlock/cancellation errors
+        if (code in TRANSIENT_PG_SQLSTATES) {
+            return SupabaseClassifiedError.TransientServerError(
+                httpStatus = httpStatus,
+                errorCode = code,
+                message = message
+            )
+        }
+
+        // 9. Future device clock skew (22023 INVALID_TRANSACTION_DATE) -> retryable
+        if (code == "22023" && lowerMessage.contains("invalid_transaction_date")) {
+            return SupabaseClassifiedError.ClockSkew(
+                httpStatus = httpStatus,
+                errorCode = code,
+                message = message
+            )
+        }
+
+        // 10. All other schema/business validation violations -> permanent conflict
         if (code in VALIDATION_SQLSTATES) {
             return SupabaseClassifiedError.ValidationError(
                 httpStatus = httpStatus,
@@ -249,6 +360,7 @@ object SupabasePostgrestErrorParser {
             )
         }
 
+        // 11. Rate limiting and transient HTTP errors
         if (httpStatus == 429) {
             return SupabaseClassifiedError.RateLimited(
                 httpStatus = httpStatus,
