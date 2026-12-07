@@ -717,6 +717,173 @@ class PullSyncAndReconciliationTest {
         assertEquals(SyncStatus.PENDING, repo.getAccountById(pendingAcc.id)!!.syncStatus)
     }
 
+    @Test
+    fun `14 conflicted local account retains positive page number and is counted once while preserving pending txs and audits`() = runBlocking {
+        val authManager = signInAndBind()
+        val pullExecutor = FakePullExecutor()
+        val repo = createRepo(authManager, pullExecutor = pullExecutor)
+
+        // Create local PENDING account on pageNumber = 1 with a pending transaction and audit log
+        val localAcc = repo.createAccount("Local Page One", "9123456789", AccountType.CUSTOMER, 15_000L, "Shop lane").getOrThrow()
+        assertEquals(1, localAcc.pageNumber)
+        val pendingTx = repo.recordConfirmedTransaction(
+            accountId = localAcc.id,
+            idempotencyKey = "idem_local_pending_on_conflict_acc",
+            type = TransactionType.CREDIT_GIVEN,
+            amountPaise = 25_000L,
+            itemDescription = "Atta 5kg",
+            transactionDateEpochMs = nowEpochMs - 2_000L,
+            isBackdated = false,
+            voiceTranscript = null
+        ).getOrThrow()
+
+        // Part A: Cloud account collides with localAcc by idempotencyKey AND shares pageNumber = 1.
+        // Previously, localAcc was stranded at tempPage = -1 AND remainingConflictCount returned 2 (double-counted).
+        pullExecutor.accounts += cloudAccount(
+            id = "acc_cloud_idem_collide",
+            idemKey = localAcc.idempotencyKey,
+            pageNumber = 1,
+            name = "Cloud Idem Collide",
+            openingPaise = 15_000L,
+            syncSeq = 1L,
+            upperBound = 1L
+        )
+        val firstPull = repo.pullCloudUpdates().getOrThrow()
+        assertTrue(firstPull.isSuccess)
+        assertEquals(1, firstPull.remainingConflictCount)
+
+        val afterPartA = repo.getAccountById(localAcc.id)!!
+        assertEquals(SyncStatus.CONFLICT, afterPartA.syncStatus)
+        assertEquals(1, afterPartA.pageNumber)
+        assertTrue(afterPartA.pageNumber >= 1)
+
+        // Part B: A valid cloud account now legitimately claims authoritative pageNumber = 1 in a pull
+        // while the conflicted local account still occupies pageNumber = 1.
+        pullExecutor.accounts += cloudAccount(
+            id = "acc_cloud_valid_p1",
+            idemKey = "acc_create_acc_cloud_valid_p1",
+            pageNumber = 1,
+            name = "Authoritative Cloud Page 1",
+            openingPaise = 0L,
+            syncSeq = 2L,
+            upperBound = 2L
+        )
+        val secondPull = repo.pullCloudUpdates().getOrThrow()
+        assertTrue(secondPull.isSuccess)
+        assertEquals(1, secondPull.remainingConflictCount)
+
+        val allAccounts = repo.observeAllAccounts().first()
+        assertEquals(2, allAccounts.size)
+        assertTrue(allAccounts.all { it.pageNumber >= 1 })
+        assertEquals(2, allAccounts.map { it.pageNumber }.toSet().size)
+
+        val cloudStored = allAccounts.first { it.id == "acc_cloud_valid_p1" }
+        val conflictedStored = allAccounts.first { it.id == localAcc.id }
+        assertEquals(1, cloudStored.pageNumber)
+        assertEquals(SyncStatus.SYNCED, cloudStored.syncStatus)
+        assertEquals(2, conflictedStored.pageNumber)
+        assertEquals(SyncStatus.CONFLICT, conflictedStored.syncStatus)
+
+        // Existing pending financial transaction and audit history on conflictedStored remain completely intact!
+        val txs = repo.observeTransactionsForAccount(localAcc.id).first()
+        assertEquals(1, txs.size)
+        assertEquals(pendingTx.id, txs.single().id)
+        assertEquals(SyncStatus.PENDING, txs.single().syncStatus)
+        assertEquals(25_000L, txs.single().amountPaise)
+        val audits = repo.observeAuditLogsForAccount(localAcc.id).first()
+        assertTrue(audits.any { it.transactionId == pendingTx.id && it.actionType == "CREATED" })
+    }
+
+    @Test
+    fun `15 concurrent cloud commit arriving after empty accounts and transactions pull is caught up cleanly after audit logs`() = runBlocking {
+        val authManager = signInAndBind()
+        val pullExecutor = FakePullExecutor()
+        val repo = createRepo(authManager, pullExecutor = pullExecutor)
+
+        // Seed an unrelated local PENDING account + transaction to prove local financial records stay intact
+        val localAcc = repo.createAccount("Local Pending Cust", "9000011111", AccountType.CUSTOMER, 5_000L, "").getOrThrow()
+        val localPendingTx = repo.recordConfirmedTransaction(
+            accountId = localAcc.id,
+            idempotencyKey = "idem_local_before_concurrent_pull",
+            type = TransactionType.CREDIT_GIVEN,
+            amountPaise = 12_000L,
+            itemDescription = "Soap",
+            transactionDateEpochMs = nowEpochMs - 3_000L,
+            isBackdated = false,
+            voiceTranscript = null
+        ).getOrThrow()
+
+        // Both accounts and transactions start empty; right before audit_logs is fetched, another device
+        // commits a new account + transaction + audit log at sync_seq = 50.
+        var concurrentCommitInjected = false
+        pullExecutor.onBeforeAuditFetch = {
+            if (!concurrentCommitInjected) {
+                concurrentCommitInjected = true
+                pullExecutor.accounts += cloudAccount(
+                    id = "acc_concurrent_50",
+                    pageNumber = 1,
+                    name = "Concurrent Device Customer",
+                    openingPaise = 10_000L,
+                    syncSeq = 50L,
+                    upperBound = 50L
+                )
+                pullExecutor.transactions += cloudTx(
+                    id = "tx_concurrent_50",
+                    accountId = "acc_concurrent_50",
+                    type = TransactionType.CREDIT_GIVEN,
+                    amountPaise = 75_000L,
+                    desc = "Rice 25kg",
+                    syncSeq = 50L,
+                    upperBound = 50L
+                )
+                pullExecutor.auditLogs += cloudAudit(
+                    id = "audit_concurrent_50",
+                    accountId = "acc_concurrent_50",
+                    txId = "tx_concurrent_50",
+                    action = "CREATED",
+                    prevPaise = null,
+                    newPaise = 75_000L,
+                    syncSeq = 50L,
+                    upperBound = 50L
+                )
+            }
+        }
+
+        val summary = repo.pullCloudUpdates().getOrThrow()
+
+        assertTrue(summary.isSuccess)
+        assertEquals(1, summary.pulledAccountCount)
+        assertEquals(1, summary.pulledTransactionCount)
+        assertEquals(1, summary.pulledAuditLogCount)
+        assertEquals(50L, summary.newPullCursorSyncSeq)
+        assertEquals(50L, metadataStore.getSyncMetadata().lastPullSyncSeq)
+
+        // Verify catch-up fetches occurred pinned to upperBoundSeq = 50L for both transactions and accounts
+        assertEquals(2, pullExecutor.txCalls.size)
+        assertEquals(50L, pullExecutor.txCalls[1].upperBoundSeq)
+        assertEquals(2, pullExecutor.accountCalls.size)
+        assertEquals(50L, pullExecutor.accountCalls[1].upperBoundSeq)
+
+        // Pulled concurrent entities are cleanly persisted and balanced
+        val cloudAcc = repo.getAccountById("acc_concurrent_50")!!
+        assertEquals(1, cloudAcc.pageNumber)
+        assertEquals(SyncStatus.SYNCED, cloudAcc.syncStatus)
+        val cloudTxs = repo.observeTransactionsForAccount("acc_concurrent_50").first()
+        assertEquals(1, cloudTxs.size)
+        assertEquals(85_000L, FinancialCalculator.calculateAccountBalance(cloudAcc, cloudTxs).netBalancePaise)
+        assertEquals(1, repo.observeAuditLogsForAccount("acc_concurrent_50").first().size)
+
+        // Pre-existing local pending account (bumped to positive page 2), pending tx, and audit log remain intact
+        val storedLocalAcc = repo.getAccountById(localAcc.id)!!
+        assertEquals(2, storedLocalAcc.pageNumber)
+        assertEquals(SyncStatus.PENDING, storedLocalAcc.syncStatus)
+        val storedLocalTxs = repo.observeTransactionsForAccount(localAcc.id).first()
+        assertEquals(1, storedLocalTxs.size)
+        assertEquals(localPendingTx.id, storedLocalTxs.single().id)
+        assertEquals(SyncStatus.PENDING, storedLocalTxs.single().syncStatus)
+        assertEquals(1, repo.observeAuditLogsForAccount(localAcc.id).first().size)
+    }
+
     // ---- Test Builders & Deterministic Fakes ----
 
     private fun cloudAccount(
@@ -813,6 +980,7 @@ class PullSyncAndReconciliationTest {
         val txCalls = mutableListOf<PullCall>()
         val auditCalls = mutableListOf<PullCall>()
         var txTransientFailuresRemainingOnPage2 = 0
+        var onBeforeAuditFetch: (() -> Unit)? = null
 
         override suspend fun pullAccountsPage(
             accessToken: String,
@@ -851,6 +1019,7 @@ class PullSyncAndReconciliationTest {
             upperBoundSeq: Long?,
             pageSize: Int
         ): SupabasePullPageOutcome<PulledCloudAuditLog> {
+            onBeforeAuditFetch?.invoke()
             auditCalls += PullCall(cursorSeq, cursorId, upperBoundSeq, pageSize)
             return pageRows(auditLogs, cursorSeq, cursorId, upperBoundSeq, pageSize, { it.syncSeq }, { it.id }, { it.upperBoundSeq })
         }

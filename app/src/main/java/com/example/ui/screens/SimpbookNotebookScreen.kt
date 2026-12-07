@@ -12,6 +12,7 @@ import androidx.core.content.ContextCompat
 import com.example.core.platform.speech.SpeechListenState
 import com.example.ui.adapter.SimpbookUiStateMapper
 import com.example.ui.adapter.toDomain
+import com.example.ui.viewmodel.CloudAuthFlowStep
 import com.example.ui.viewmodel.NotebookOverlay
 import com.example.ui.viewmodel.SimpbookUiState
 import com.example.ui.viewmodel.SimpbookViewModel
@@ -38,7 +39,15 @@ fun SimpbookNotebookScreen(
 
     // Handle Android system back gesture when any modal overlay is active
     BackHandler(enabled = uiState.activeOverlay != NotebookOverlay.None) {
-        viewModel.closeOverlay()
+        if (uiState.activeOverlay == NotebookOverlay.CloudAuthSheet) {
+            when (uiState.cloudAuthFlow.step) {
+                CloudAuthFlowStep.OTP_VERIFICATION -> viewModel.editCloudAuthEmail()
+                CloudAuthFlowStep.FIRST_BIND_CONFIRMATION -> viewModel.cancelCloudFirstTimeBinding()
+                CloudAuthFlowStep.EMAIL_ENTRY -> viewModel.closeOverlay()
+            }
+        } else {
+            viewModel.closeOverlay()
+        }
     }
 
     // Runtime RECORD_AUDIO permission launcher for native Android SpeechRecognizer
@@ -120,6 +129,7 @@ fun SimpbookNotebookScreen(
                     }
                     LedgerOverlayUi.SyncQueue -> viewModel.openOverlay(NotebookOverlay.SyncAndBackupSheet)
                     LedgerOverlayUi.Settings -> viewModel.openOverlay(NotebookOverlay.PinSettingsSheet)
+                    LedgerOverlayUi.CloudAuth -> viewModel.openCloudAuthFlow()
                     is LedgerOverlayUi.ConfirmVoiceProposal -> {
                         // Voice proposals are opened by the ViewModel interpreter pipeline
                     }
@@ -188,7 +198,16 @@ fun SimpbookNotebookScreen(
             onDisablePin = viewModel::disableMerchantPin,
             onLockNow = viewModel::lockNotebookNow,
             onUnlockWithPin = viewModel::unlockWithPin,
-            onLoadDevDemoData = viewModel::loadDevelopmentDemoData
+            onLoadDevDemoData = viewModel::loadDevelopmentDemoData,
+            onOpenCloudAuth = viewModel::openCloudAuthFlow,
+            onRequestCloudOtp = viewModel::requestCloudEmailOtp,
+            onVerifyCloudOtp = viewModel::verifyCloudEmailOtp,
+            onEditCloudAuthEmail = viewModel::editCloudAuthEmail,
+            onConfirmFirstTimeBinding = viewModel::confirmCloudFirstTimeBinding,
+            onCancelFirstTimeBinding = viewModel::cancelCloudFirstTimeBinding,
+            onRetryCloudVerification = viewModel::retryCloudOwnershipVerification,
+            onSignOutCloud = viewModel::signOutCloudSync,
+            onDismissCloudAuthNotice = viewModel::dismissCloudAuthNotice
         )
     }
 

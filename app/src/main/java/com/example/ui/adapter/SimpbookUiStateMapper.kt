@@ -1,6 +1,8 @@
 package com.example.ui.adapter
 
 import com.example.core.platform.speech.SpeechListenState
+import com.example.ui.viewmodel.CloudAuthFlowStep
+import com.example.ui.viewmodel.CloudAuthNoticeType
 import com.example.ui.viewmodel.NotebookOverlay
 import com.example.ui.viewmodel.SimpbookUiState
 import com.shivapeddi.simpbook.core.domain.finance.FinancialCalculator
@@ -9,7 +11,13 @@ import com.shivapeddi.simpbook.core.domain.model.AppLanguage
 import com.shivapeddi.simpbook.core.domain.model.LedgerTransaction
 import com.shivapeddi.simpbook.core.domain.model.SyncStatus
 import com.shivapeddi.simpbook.core.domain.model.TransactionType
+import com.shivapeddi.simpbook.core.domain.sync.MerchantAccountStatus
+import com.shivapeddi.simpbook.core.domain.sync.MerchantOwnershipState
 import com.shivapeddi.simpbook.core.domain.sync.SyncConflictDetailCodec
+import com.shivapeddi.simpbook.composeapp.ledger.CloudAccountUiState
+import com.shivapeddi.simpbook.composeapp.ledger.CloudAuthNoticeKind
+import com.shivapeddi.simpbook.composeapp.ledger.CloudAuthStatusKind
+import com.shivapeddi.simpbook.composeapp.ledger.CloudAuthStep
 import com.shivapeddi.simpbook.composeapp.ledger.FeedbackBannerUi
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerAccountPageUi
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerAccountType
@@ -146,6 +154,7 @@ object SimpbookUiStateMapper {
             )
             NotebookOverlay.SyncAndBackupSheet -> LedgerOverlayUi.SyncQueue
             NotebookOverlay.PinSettingsSheet -> LedgerOverlayUi.Settings
+            NotebookOverlay.CloudAuthSheet -> LedgerOverlayUi.CloudAuth
         }
 
         val mappedAuditLogs = state.activeAccountAuditLogs.map { log ->
@@ -215,6 +224,8 @@ object SimpbookUiStateMapper {
             else -> LedgerCloudSyncState.PENDING
         }
 
+        val mappedCloudAccount = mapCloudAccount(state, timestampFormat)
+
         return LedgerScreenUiState(
             isLoading = state.isLoading,
             shopName = state.shopName,
@@ -240,7 +251,102 @@ object SimpbookUiStateMapper {
             activeOverlay = mappedOverlay,
             isDebugBuild = state.isDebugBuild,
             cloudSyncState = overallSyncState,
-            isSyncing = state.isSyncing
+            isSyncing = state.isSyncing,
+            cloudAccount = mappedCloudAccount
+        )
+    }
+
+    private fun mapCloudAccount(
+        state: SimpbookUiState,
+        timestampFormat: SimpleDateFormat
+    ): CloudAccountUiState {
+        val ownership = state.cloudOwnershipState
+        val meta = state.syncMetadata
+        val flow = state.cloudAuthFlow
+        val blockedReason = meta.syncBlockedReason?.takeIf { it.isNotBlank() }
+
+        val statusKind = when {
+            !state.isCloudSyncConfigured -> CloudAuthStatusKind.NOT_CONFIGURED
+            ownership is MerchantOwnershipState.MerchantMismatch ||
+                blockedReason == "MERCHANT_MISMATCH" -> CloudAuthStatusKind.MERCHANT_MISMATCH
+            (ownership is MerchantOwnershipState.VerifiedMatch && !ownership.isSyncAllowed) ||
+                (ownership is MerchantOwnershipState.RequiresFirstBindConfirmation &&
+                    ownership.verifiedMerchant.accountStatus != MerchantAccountStatus.ACTIVE) ||
+                (blockedReason?.startsWith("MERCHANT_") == true) -> CloudAuthStatusKind.MERCHANT_INACTIVE
+            blockedReason != null -> CloudAuthStatusKind.SYNC_BLOCKED
+            flow.noticeType == CloudAuthNoticeType.SESSION_EXPIRED &&
+                ownership is MerchantOwnershipState.Unauthenticated -> CloudAuthStatusKind.SESSION_EXPIRED
+            flow.noticeType == CloudAuthNoticeType.AUTHORIZATION_FAILED -> CloudAuthStatusKind.AUTHORIZATION_FAILED
+            ownership is MerchantOwnershipState.RequiresFirstBindConfirmation ->
+                CloudAuthStatusKind.AWAITING_BIND_CONFIRMATION
+            ownership is MerchantOwnershipState.VerifiedMatch -> CloudAuthStatusKind.BOUND_AND_READY
+            ownership is MerchantOwnershipState.AuthenticatedUnverified ->
+                CloudAuthStatusKind.AUTHENTICATED_UNVERIFIED
+            else -> CloudAuthStatusKind.SIGNED_OUT
+        }
+
+        val email = when (ownership) {
+            is MerchantOwnershipState.VerifiedMatch -> ownership.email
+            is MerchantOwnershipState.RequiresFirstBindConfirmation -> ownership.email
+            is MerchantOwnershipState.AuthenticatedUnverified -> ownership.email
+            is MerchantOwnershipState.MerchantMismatch -> ownership.email
+            MerchantOwnershipState.Unauthenticated -> null
+        }
+
+        val isSignedIn = ownership !is MerchantOwnershipState.Unauthenticated
+        val isSyncBlocked = blockedReason != null ||
+            statusKind == CloudAuthStatusKind.MERCHANT_MISMATCH ||
+            statusKind == CloudAuthStatusKind.MERCHANT_INACTIVE ||
+            statusKind == CloudAuthStatusKind.AUTHORIZATION_FAILED ||
+            statusKind == CloudAuthStatusKind.SYNC_BLOCKED
+        val isSyncAvailable = state.isCloudSyncConfigured && !isSyncBlocked && ownership.isSyncAllowed
+        val lastSyncEpoch = listOfNotNull(meta.lastPushEpochMs, meta.lastPullEpochMs).maxOrNull()
+
+        return CloudAccountUiState(
+            isBackendConfigured = state.isCloudSyncConfigured,
+            statusKind = statusKind,
+            isSignedIn = isSignedIn,
+            isSyncAvailable = isSyncAvailable,
+            isSyncBlocked = isSyncBlocked,
+            authenticatedEmail = email,
+            isLedgerBound = !meta.linkedMerchantId.isNullOrBlank(),
+            merchantAccountStatus = when (ownership) {
+                is MerchantOwnershipState.VerifiedMatch -> ownership.verifiedMerchant.accountStatus.name
+                is MerchantOwnershipState.RequiresFirstBindConfirmation -> ownership.verifiedMerchant.accountStatus.name
+                else -> meta.merchantAccountStatus
+            },
+            formattedLastSyncTime = lastSyncEpoch?.let { timestampFormat.format(Date(it)) },
+            syncBlockedReason = blockedReason,
+            step = when (flow.step) {
+                CloudAuthFlowStep.EMAIL_ENTRY -> CloudAuthStep.EMAIL_ENTRY
+                CloudAuthFlowStep.OTP_VERIFICATION -> CloudAuthStep.OTP_VERIFICATION
+                CloudAuthFlowStep.FIRST_BIND_CONFIRMATION -> CloudAuthStep.FIRST_BIND_CONFIRMATION
+            },
+            pendingOtpEmail = flow.pendingEmail,
+            pendingBindShopName = (ownership as? MerchantOwnershipState.RequiresFirstBindConfirmation)
+                ?.verifiedMerchant?.shopName,
+            isRequestingOtp = flow.isRequestingOtp,
+            isVerifyingOtp = flow.isVerifyingOtp,
+            isConfirmingBinding = flow.isConfirmingBinding,
+            isSigningOut = flow.isSigningOut,
+            isVerifyingOwnership = flow.isVerifyingOwnership,
+            noticeKind = when (flow.noticeType) {
+                CloudAuthNoticeType.NONE -> CloudAuthNoticeKind.NONE
+                CloudAuthNoticeType.OTP_SENT -> CloudAuthNoticeKind.OTP_SENT
+                CloudAuthNoticeType.LEDGER_BOUND -> CloudAuthNoticeKind.LEDGER_BOUND
+                CloudAuthNoticeType.SIGN_OUT_COMPLETED -> CloudAuthNoticeKind.SIGN_OUT_COMPLETED
+                CloudAuthNoticeType.INVALID_EMAIL -> CloudAuthNoticeKind.INVALID_EMAIL
+                CloudAuthNoticeType.INVALID_OR_EXPIRED_OTP -> CloudAuthNoticeKind.INVALID_OR_EXPIRED_OTP
+                CloudAuthNoticeType.OFFLINE_NETWORK -> CloudAuthNoticeKind.OFFLINE_NETWORK
+                CloudAuthNoticeType.SESSION_EXPIRED -> CloudAuthNoticeKind.SESSION_EXPIRED
+                CloudAuthNoticeType.MERCHANT_MISMATCH -> CloudAuthNoticeKind.MERCHANT_MISMATCH
+                CloudAuthNoticeType.MERCHANT_INACTIVE -> CloudAuthNoticeKind.MERCHANT_INACTIVE
+                CloudAuthNoticeType.AUTHORIZATION_FAILED -> CloudAuthNoticeKind.AUTHORIZATION_FAILED
+                CloudAuthNoticeType.NOT_CONFIGURED -> CloudAuthNoticeKind.NOT_CONFIGURED
+                CloudAuthNoticeType.GENERIC_ERROR -> CloudAuthNoticeKind.GENERIC_ERROR
+            },
+            noticeDetail = flow.noticeDetail,
+            isNoticeError = flow.isNoticeError
         )
     }
 

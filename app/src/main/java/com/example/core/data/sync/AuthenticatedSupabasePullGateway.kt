@@ -129,7 +129,8 @@ class AuthenticatedSupabasePullGateway(
         for (acc in accountsResult) {
             allAccounts[acc.id] = acc
         }
-        if (accountsFetch.upperBoundSeq == null &&
+        var accountsUpperBound: Long? = accountsFetch.upperBoundSeq
+        if (accountsUpperBound == null &&
             pinnedUpper != null &&
             txResult.any { !allAccounts.containsKey(it.accountId) }
         ) {
@@ -149,12 +150,19 @@ class AuthenticatedSupabasePullGateway(
                 is TablePullResult.Failure -> return catchUpAccounts.failure
                 is TablePullResult.Success -> {
                     activeToken = catchUpAccounts.latestToken
+                    accountsUpperBound = pinnedUpper
                     for (acc in catchUpAccounts.rows) {
                         allAccounts[acc.id] = acc
                     }
                 }
             }
         }
+
+        val allTransactions = LinkedHashMap<String, PulledCloudTransaction>(txResult.size)
+        for (tx in txResult) {
+            allTransactions[tx.id] = tx
+        }
+        var transactionsUpperBound: Long? = txFetch.upperBoundSeq
 
         // 6. Pull audit logs under same unified upper bound
         val auditFetch = pullAllPages(
@@ -183,11 +191,73 @@ class AuthenticatedSupabasePullGateway(
             }
         }
 
+        // Symmetric catch-up guard: if accounts and/or transactions returned empty (or an older upper
+        // bound) before audit logs saw a concurrent commit at pinnedUpper, catch up transactions
+        // first and then accounts pinned to the exact same pinnedUpper so parent references stay intact.
+        val postAuditUpper = pinnedUpper
+        if (postAuditUpper != null &&
+            (transactionsUpperBound == null || postAuditUpper > transactionsUpperBound) &&
+            auditResult.any { !allTransactions.containsKey(it.transactionId) }
+        ) {
+            val catchUpTxs = pullAllPages(
+                initialToken = activeToken,
+                startCursorSeq = safeAfterSeq,
+                initialUpperBound = postAuditUpper,
+                expectedMerchantId = expectedMerchantId,
+                extractSeq = { it.syncSeq },
+                extractId = { it.id },
+                extractMerchantId = { it.merchantId },
+                pageFetcher = { token, cSeq, cId, upper ->
+                    pullRpcExecutor.pullTransactionsPage(token, cSeq, cId, upper, pageSize)
+                }
+            )
+            when (catchUpTxs) {
+                is TablePullResult.Failure -> return catchUpTxs.failure
+                is TablePullResult.Success -> {
+                    activeToken = catchUpTxs.latestToken
+                    transactionsUpperBound = postAuditUpper
+                    for (tx in catchUpTxs.rows) {
+                        allTransactions[tx.id] = tx
+                    }
+                }
+            }
+        }
+
+        if (postAuditUpper != null &&
+            (accountsUpperBound == null || postAuditUpper > accountsUpperBound) &&
+            (auditResult.any { !allAccounts.containsKey(it.accountId) } ||
+                allTransactions.values.any { !allAccounts.containsKey(it.accountId) })
+        ) {
+            val catchUpAccounts = pullAllPages(
+                initialToken = activeToken,
+                startCursorSeq = safeAfterSeq,
+                initialUpperBound = postAuditUpper,
+                expectedMerchantId = expectedMerchantId,
+                extractSeq = { it.syncSeq },
+                extractId = { it.id },
+                extractMerchantId = { it.merchantId },
+                pageFetcher = { token, cSeq, cId, upper ->
+                    pullRpcExecutor.pullAccountsPage(token, cSeq, cId, upper, pageSize)
+                }
+            )
+            when (catchUpAccounts) {
+                is TablePullResult.Failure -> return catchUpAccounts.failure
+                is TablePullResult.Success -> {
+                    activeToken = catchUpAccounts.latestToken
+                    accountsUpperBound = postAuditUpper
+                    for (acc in catchUpAccounts.rows) {
+                        allAccounts[acc.id] = acc
+                    }
+                }
+            }
+        }
+
         val finalAccounts = allAccounts.values.toList()
+        val finalTransactions = allTransactions.values.toList()
         val maxRowSeq = maxOf(
             safeAfterSeq,
             finalAccounts.maxOfOrNull { it.syncSeq } ?: 0L,
-            txResult.maxOfOrNull { it.syncSeq } ?: 0L,
+            finalTransactions.maxOfOrNull { it.syncSeq } ?: 0L,
             auditResult.maxOfOrNull { it.syncSeq } ?: 0L
         )
         val effectiveUpper = maxOf(safeAfterSeq, pinnedUpper ?: maxRowSeq)
@@ -195,7 +265,7 @@ class AuthenticatedSupabasePullGateway(
         return RemotePullResult.Success(
             expectedMerchantId = expectedMerchantId,
             accounts = finalAccounts,
-            transactions = txResult,
+            transactions = finalTransactions,
             auditLogs = auditResult,
             nextCursorSyncSeq = maxOf(safeAfterSeq, effectiveUpper, maxRowSeq),
             upperBoundSyncSeq = effectiveUpper,

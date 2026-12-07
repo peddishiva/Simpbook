@@ -25,11 +25,21 @@ It combines a minimalist digital ruled ledger UI (built with Compose Multiplatfo
   - PBKDF2-HMAC-SHA256 key derivation (`Pbkdf2PinKeyDerivation`) with Android Keystore AES-GCM secret wrapping (`AndroidKeystoreSecretBox`) and brute-force lockout protection.
   - Encrypted PIN preferences (`simpbook_merchant_prefs.preferences_pb`) are explicitly excluded from Android cloud backup and device transfer (`backup_rules.xml`, `data_extraction_rules.xml`).
 - **Safe Offline-First Room Persistence & Migrations**
-  - Local Room SQLite database with explicit versioned migrations through Room schema version 3 (including the additive `v2 -> v3` sync metadata migration), zero destructive migration fallbacks, and committed Room schema snapshots (`app/schemas/` (currently committed schema snapshots 1 and 2; Room database code is at version 3)).
+  - Local Room SQLite database with explicit versioned migrations through Room schema version 3 (including the additive `v2 -> v3` sync metadata migration), zero destructive migration fallbacks, and committed Room schema snapshots (`app/schemas/`: `1.json`, `2.json`, `3.json`).
   - Fresh installations start genuinely empty with zero automatic demo-data seeding (a manual demo-data loader exists for debug builds only and is blocked in release builds and non-empty ledgers).
-- **Truthful Offline-First Sync Queue**
-  - Every local write creates a `PENDING` sync queue entry with a stable idempotency key and state-machine transitions (`SyncStateMachine`).
-  - Records are never falsely marked `SYNCED` upon local save; they remain `PENDING` or transition to retryable `FAILED` until a configured remote backend returns a verified acknowledgement.
+- **Truthful Offline-First Sync Queue & Authenticated Cloud Push (Phase 3B-2)**
+  - Every local write creates a `PENDING` sync queue entry with a stable idempotency key and deterministic state-machine transitions (`SyncStateMachine`).
+  - Records are never falsely marked `SYNCED` upon local save; they remain `PENDING` or transition to retryable `FAILED` / `CONFLICT` until a configured remote backend returns a verified acknowledgement.
+  - Authenticated push synchronization validates server acknowledgements/receipts, applies bounded retry/backoff for transient failures, quarantines permanent conflicts safely, and integrates with local Room persistence via `CloudSyncFactory` (falling back safely to offline-only `UnconfiguredRemoteSyncGateway` when Supabase credentials are not configured).
+- **Cloud Pull, Reconciliation & Conflict Protection (Phase 3B-3)**
+  - Authenticated incremental cloud pull retrieves remote updates using persisted cursor watermarks and applies snapshots transactionally through `PullSnapshotApplier`.
+  - Preserves unacknowledged local writes, reconciles eligible quarantined conflicts against authoritative server state, and blocks misleading `SYNCED` status whenever sync is blocked or incomplete.
+- **Cloud Authentication UI & Merchant Ownership Protection (Phase 3B-4)**
+  - Dedicated Compose Multiplatform Email OTP sign-in and account-management UI (`CloudAuthOverlay` and `CloudAccountSettingsSection`) integrated into Settings, with **English**, **Hindi (हिंदी)**, and **Telugu (తెలుగు)** localization (`CloudAuthStrings`) and full **Light** and **Dark** theme support (`SimpbookTheme`).
+  - Enforces explicit user confirmation before first-time binding of a local ledger to a cloud merchant account.
+  - Persists session tokens exclusively through Android Keystore AES-GCM encrypted storage (`EncryptedCloudSessionStore`), with `simpbook_cloud_session.preferences_pb` excluded from Android cloud backup and device transfer (`backup_rules.xml`, `data_extraction_rules.xml`).
+  - Provides safe sign-out (cancelling in-flight sync/auth operations and clearing local tokens while preserving `linkedMerchantId` and all local Room ledger data) and strict merchant-mismatch protection that blocks push/pull whenever the signed-in account does not match the bound ledger.
+  - Classifies Supabase PostgREST and GoTrue v2 auth errors deterministically (`SupabasePostgrestErrorParser`), prioritizing semantic `error_code` values over numeric HTTP status codes so OTP and session failures surface accurate localized feedback.
 
 ---
 
@@ -53,20 +63,20 @@ Simpbook follows an Android-first Kotlin Multiplatform architecture:
 Simpbook/
 ├── app/                     # Android application entry point, Room DB/migrations, PIN security,
 │                            # Android Speech/TTS, Firebase AI Logic & App Check, ViewModel
-│   ├── schemas/             # Exported Room schema snapshots (1.json, 2.json)
+│   ├── schemas/             # Exported Room schema snapshots (1.json, 2.json, 3.json)
 │   └── src/
 │       ├── main/            # Android app source & resources
 │       ├── test/            # JVM unit, security, migration, sync, seeding & lifecycle tests
 │       └── androidTest/     # Android instrumentation smoke test
-├── composeApp/              # Shared Compose Multiplatform UI (digital ruled ledger, overlays, design tokens)
+├── composeApp/              # Shared Compose Multiplatform UI (digital ruled ledger, overlays, Cloud Auth UI, design tokens)
 │   └── src/
-│       ├── commonMain/      # Shared UI screens, components, theme, item parser
-│       ├── commonTest/      # Shared UI logic tests
+│       ├── commonMain/      # Shared UI screens, components, theme, item parser, multilingual strings
+│       ├── commonTest/      # Shared UI & localization tests
 │       └── iosMain/         # Initial iOS UIViewController bridge shell
 ├── core/
 │   ├── common/              # Shared cross-module utilities (KMP)
 │   ├── domain/              # Pure KMP financial calculator, ledger models, PIN & sync contracts, offline parser
-│   └── data/                # KMP data module scaffolding (Room/Ktor/DataStore dependencies configured)
+│   └── data/                # KMP sync & Supabase client layer (GoTrue v2 auth, push/pull RPCs, error classification)
 ├── gradle/                  # Version catalog (libs.versions.toml) and Gradle wrapper
 ├── gradlew / gradlew.bat    # Unix and Windows Gradle wrapper scripts
 ├── supabase/
@@ -120,8 +130,8 @@ Simpbook runs fully offline for ledger accounts, manual entry, search, PIN lock,
 
 > **Build resilience:** Both `gradle.properties` (`googleServices.missing.passthrough=true`) and `app/build.gradle.kts` (`MissingGoogleServicesStrategy.WARN`) allow local compilation and unit tests to succeed even when `app/google-services.json` is not yet present.
 
-### 3. Supabase Cloud Sync Setup (Optional — Backend and Authenticated Push Client Implemented; App Wiring Pending)
-Offline local ledger operations never require a Supabase account or network connectivity. When you are ready to provision optional cloud backup and multi-device sync using a dedicated Supabase project:
+### 3. Supabase Cloud Sync Setup (Optional — Offline-First by Default)
+Offline local ledger operations never require a Supabase account or network connectivity. When you want to enable optional cloud backup and multi-device sync using a dedicated Supabase project:
 
 1. **Create a Dedicated Supabase Project**
    - Create a dedicated Supabase project for Simpbook (recommended region: **Mumbai / `ap-south-1`** for Indian Kirana merchants).
@@ -151,7 +161,7 @@ Offline local ledger operations never require a Supabase account or network conn
      - `SUPABASE_PUBLISHABLE_KEY` (your project's public publishable / anon key)
    - **Never** place the Supabase `service_role` / secret key in `.env`, `.env.example`, or Android client code.
 
-> **Current status:** Phase 3A backend, Phase 3B-1 authentication/session persistence, and Phase 3B-2 authenticated push gateway, RPC client, acknowledgement validation, retry/backoff, and conflict handling are implemented. `CloudSyncFactory` assembles the stack, but it is opt-in and is **not yet wired into `MainActivity` or `SimpbookViewModel`**. The app therefore still uses `UnconfiguredRemoteSyncGateway` by default; local writes remain safely queued and are not uploaded from the running app yet.
+> **Runtime behavior:** When `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` are configured in the build environment, `CloudSyncFactory` wires the Phase 3B-1/3B-2/3B-3/3B-4 cloud auth, push, and pull stack into `MainActivity` and `SimpbookViewModel` for user-triggered manual sync. When unconfigured, the app falls back to `UnconfiguredRemoteSyncGateway` and operates fully offline with all local writes safely queued in Room.
 
 ---
 
@@ -170,27 +180,21 @@ Offline local ledger operations never require a Supabase account or network conn
 ### Run Unit, Migration, Security, Sync & Lifecycle Tests
 - **macOS / Linux:**
   ```bash
-  ./gradlew :app:testDebugUnitTest \
-    --tests "com.example.SimpbookViewModelLifecycleTest" \
-    --tests "com.example.SimpbookFreshInstallAndSeedingTest" \
-    --tests "com.example.SimpbookSyncFlowTest" \
-    --tests "com.example.SimpbookDatabaseMigrationTest" \
-    --tests "com.example.PinSecurityTest" \
-    --tests "com.example.SimpbookUiAdapterTest" \
-    --tests "com.example.ExampleUnitTest" \
-    :core:domain:testAndroidHostTest \
-    :composeApp:testAndroidHostTest
+  ./gradlew :core:domain:testAndroidHostTest \
+    :core:data:testAndroidHostTest \
+    :composeApp:testAndroidHostTest \
+    :app:testDebugUnitTest
   ```
 - **Windows:**
   ```bat
-  gradlew.bat :app:testDebugUnitTest :core:domain:testAndroidHostTest :composeApp:testAndroidHostTest
+  gradlew.bat :core:domain:testAndroidHostTest :core:data:testAndroidHostTest :composeApp:testAndroidHostTest :app:testDebugUnitTest
   ```
 
 ---
 
 ## Current Limitations
 
-- **App-level Cloud Sync Wiring Pending:** The authenticated Supabase push client and `CloudSyncFactory` are implemented (Phases 3B-1 and 3B-2), but `MainActivity` still constructs `LedgerRepositoryImpl` without a configured `RemoteSyncGateway`. The repository therefore defaults to `UnconfiguredRemoteSyncGateway`; end-to-end app-triggered upload, lifecycle handling, and device/network validation remain pending.
-- **Android-First Delivery (iOS Bindings Pending):** Shared UI (`:composeApp`) and financial domain (`:core:domain`) compile as Kotlin Multiplatform modules, while iOS-specific storage, speech, and Keychain bindings are not yet implemented (`MainViewController.kt` is currently a UI entry shell).
+- **Manual Cloud Sync Only:** Cloud push and pull synchronization are explicitly user-triggered from the Sync UI; automatic background scheduling (e.g., WorkManager periodic sync) is not yet implemented.
+- **Android-First Delivery (iOS Bindings Pending):** Shared UI (`:composeApp`), financial domain (`:core:domain`), and sync clients (`:core:data`) compile as Kotlin Multiplatform modules, while iOS-specific storage, speech, and Keychain bindings are not yet implemented (`MainViewController.kt` is currently a UI entry shell).
 - **Legacy Files Temporarily Retained:** Pre-redesign UI/domain compatibility files in `:app` are intentionally retained during the incremental migration and will be cleaned up in a dedicated cleanup milestone.
-- **Robolectric Offline/Rate-Limit Sensitivity:** `ExampleRobolectricTest` downloads Android framework jars from Maven Central on first run; in restricted or rate-limited CI/container environments, run the bundled-SQLite and JVM test suites listed above.
+- **Robolectric Offline/Rate-Limit Sensitivity:** Robolectric tests download Android framework jars from Maven Central on first run; in restricted or rate-limited CI/container environments, ensure the Robolectric SDK jar is pre-cached locally.

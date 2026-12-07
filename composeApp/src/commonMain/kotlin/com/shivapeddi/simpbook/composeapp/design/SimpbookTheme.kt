@@ -1,8 +1,10 @@
 package com.shivapeddi.simpbook.composeapp.design
 
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -121,31 +123,57 @@ private val SimpbookShapes = Shapes(
 @Composable
 fun SimpbookDesignTheme(
     fonts: SimpbookFontFamilies = SimpbookFontFamilies(),
-    colors: SimpbookColors = SimpbookColors(),
+    darkTheme: Boolean = isSystemInDarkTheme(),
+    colors: SimpbookColors = if (darkTheme) DarkSimpbookColors else SimpbookColors(),
     content: @Composable () -> Unit
 ) {
-    val materialColors = lightColorScheme(
-        primary = colors.accentPrimary,
-        onPrimary = colors.inkOnDark,
-        primaryContainer = colors.accentBlueSoft,
-        onPrimaryContainer = colors.accentBlue,
-        secondary = colors.accentBlue,
-        onSecondary = colors.inkOnDark,
-        secondaryContainer = colors.searchFieldSurface,
-        onSecondaryContainer = colors.inkPrimary,
-        tertiary = colors.paymentInk,
-        onTertiary = colors.inkOnDark,
-        background = colors.canvasBackground,
-        onBackground = colors.inkPrimary,
-        surface = colors.ledgerSurface,
-        onSurface = colors.inkPrimary,
-        surfaceVariant = colors.ledgerSubtleSurface,
-        onSurfaceVariant = colors.inkSecondary,
-        outline = colors.recordDivider,
-        outlineVariant = colors.ruleHairline,
-        error = colors.creditInk,
-        onError = colors.inkOnDark
-    )
+    val materialColors = if (darkTheme) {
+        darkColorScheme(
+            primary = colors.accentPrimary,
+            onPrimary = colors.inkOnDark,
+            primaryContainer = colors.accentBlueSoft,
+            onPrimaryContainer = colors.accentBlue,
+            secondary = colors.accentBlue,
+            onSecondary = colors.inkOnDark,
+            secondaryContainer = colors.searchFieldSurface,
+            onSecondaryContainer = colors.inkPrimary,
+            tertiary = colors.paymentInk,
+            onTertiary = colors.inkOnDark,
+            background = colors.canvasBackground,
+            onBackground = colors.inkPrimary,
+            surface = colors.ledgerSurface,
+            onSurface = colors.inkPrimary,
+            surfaceVariant = colors.ledgerSubtleSurface,
+            onSurfaceVariant = colors.inkSecondary,
+            outline = colors.recordDivider,
+            outlineVariant = colors.ruleHairline,
+            error = colors.creditInk,
+            onError = colors.inkOnDark
+        )
+    } else {
+        lightColorScheme(
+            primary = colors.accentPrimary,
+            onPrimary = colors.inkOnDark,
+            primaryContainer = colors.accentBlueSoft,
+            onPrimaryContainer = colors.accentBlue,
+            secondary = colors.accentBlue,
+            onSecondary = colors.inkOnDark,
+            secondaryContainer = colors.searchFieldSurface,
+            onSecondaryContainer = colors.inkPrimary,
+            tertiary = colors.paymentInk,
+            onTertiary = colors.inkOnDark,
+            background = colors.canvasBackground,
+            onBackground = colors.inkPrimary,
+            surface = colors.ledgerSurface,
+            onSurface = colors.inkPrimary,
+            surfaceVariant = colors.ledgerSubtleSurface,
+            onSurfaceVariant = colors.inkSecondary,
+            outline = colors.recordDivider,
+            outlineVariant = colors.ruleHairline,
+            error = colors.creditInk,
+            onError = colors.inkOnDark
+        )
+    }
 
     CompositionLocalProvider(
         LocalSimpbookColors provides colors,

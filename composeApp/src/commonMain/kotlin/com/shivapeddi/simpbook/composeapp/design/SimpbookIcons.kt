@@ -415,4 +415,116 @@ object SimpbookIcons {
             }
         }
     }
+
+    val Mail: ImageVector by lazy {
+        strokeIcon("Mail") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.85f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4f, 6f)
+                horizontalLineTo(20f)
+                curveTo(21.1f, 6f, 22f, 6.9f, 22f, 8f)
+                verticalLineTo(16f)
+                curveTo(22f, 17.1f, 21.1f, 18f, 20f, 18f)
+                horizontalLineTo(4f)
+                curveTo(2.9f, 18f, 2f, 17.1f, 2f, 16f)
+                verticalLineTo(8f)
+                curveTo(2f, 6.9f, 2.9f, 6f, 4f, 6f)
+                close()
+                moveTo(22f, 8f)
+                lineTo(12f, 13.5f)
+                lineTo(2f, 8f)
+            }
+        }
+    }
+
+    val ShieldCheck: ImageVector by lazy {
+        strokeIcon("ShieldCheck") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.85f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(12f, 3f)
+                lineTo(19f, 6f)
+                verticalLineTo(11.5f)
+                curveTo(19f, 16.2f, 16.05f, 19.8f, 12f, 21f)
+                curveTo(7.95f, 19.8f, 5f, 16.2f, 5f, 11.5f)
+                verticalLineTo(6f)
+                lineTo(12f, 3f)
+                close()
+                moveTo(9f, 12f)
+                lineTo(11.2f, 14.2f)
+                lineTo(15.3f, 9.8f)
+            }
+        }
+    }
+
+    val AlertTriangle: ImageVector by lazy {
+        strokeIcon("AlertTriangle") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.85f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(10.3f, 3.9f)
+                lineTo(2.6f, 17.2f)
+                curveTo(1.85f, 18.5f, 2.78f, 20f, 4.3f, 20f)
+                horizontalLineTo(19.7f)
+                curveTo(21.22f, 20f, 22.15f, 18.5f, 21.4f, 17.2f)
+                lineTo(13.7f, 3.9f)
+                curveTo(12.95f, 2.6f, 11.05f, 2.6f, 10.3f, 3.9f)
+                close()
+                moveTo(12f, 9.5f)
+                verticalLineTo(13.5f)
+                moveTo(12f, 16.8f)
+                horizontalLineTo(12.01f)
+            }
+        }
+    }
+
+    val LogOut: ImageVector by lazy {
+        strokeIcon("LogOut") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.85f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(9f, 21f)
+                horizontalLineTo(5f)
+                curveTo(3.9f, 21f, 3f, 20.1f, 3f, 19f)
+                verticalLineTo(5f)
+                curveTo(3f, 3.9f, 3.9f, 3f, 5f, 3f)
+                horizontalLineTo(9f)
+                moveTo(16f, 17f)
+                lineTo(21f, 12f)
+                lineTo(16f, 7f)
+                moveTo(21f, 12f)
+                horizontalLineTo(9f)
+            }
+        }
+    }
+
+    val ArrowLeft: ImageVector by lazy {
+        strokeIcon("ArrowLeft") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(19f, 12f)
+                horizontalLineTo(5f)
+                moveTo(11f, 18f)
+                lineTo(5f, 12f)
+                lineTo(11f, 6f)
+            }
+        }
+    }
 }

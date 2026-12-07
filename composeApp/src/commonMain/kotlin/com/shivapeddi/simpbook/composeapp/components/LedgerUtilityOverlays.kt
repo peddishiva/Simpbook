@@ -53,6 +53,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.shivapeddi.simpbook.composeapp.design.SimpbookDesign
 import com.shivapeddi.simpbook.composeapp.design.SimpbookIcons
+import com.shivapeddi.simpbook.composeapp.ledger.CloudAccountUiState
 import com.shivapeddi.simpbook.composeapp.ledger.FeedbackBannerUi
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerAccountPageUi
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerAccountType
@@ -747,6 +748,8 @@ fun MerchantSettingsOverlay(
     shopName: String,
     isPinEnabled: Boolean,
     isVoiceResponseEnabled: Boolean,
+    language: LedgerLanguage = LedgerLanguage.ENGLISH,
+    cloudAccount: CloudAccountUiState = CloudAccountUiState(),
     canLoadDevDemoData: Boolean = false,
     feedbackBanner: FeedbackBannerUi? = null,
     onDismissFeedback: () -> Unit = {},
@@ -755,6 +758,10 @@ fun MerchantSettingsOverlay(
     onDisablePin: () -> Unit,
     onLockNow: () -> Unit,
     onToggleVoiceResponse: (Boolean) -> Unit,
+    onOpenCloudAuth: () -> Unit = {},
+    onRetryCloudVerification: () -> Unit = {},
+    onSignOutCloud: () -> Unit = {},
+    onDismissCloudAuthNotice: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val colors = SimpbookDesign.colors
@@ -885,6 +892,19 @@ fun MerchantSettingsOverlay(
                         Text("Save")
                     }
                 }
+
+                Spacer(modifier = Modifier.height(18.dp))
+                HorizontalDivider(thickness = 0.75.dp, color = colors.ruleHairline)
+                Spacer(modifier = Modifier.height(16.dp))
+
+                CloudAccountSettingsSection(
+                    cloudAccount = cloudAccount,
+                    language = language,
+                    onOpenCloudAuth = onOpenCloudAuth,
+                    onRetryVerification = onRetryCloudVerification,
+                    onSignOutConfirmed = onSignOutCloud,
+                    onDismissNotice = onDismissCloudAuthNotice
+                )
 
                 if (canLoadDevDemoData) {
                     Spacer(modifier = Modifier.height(14.dp))

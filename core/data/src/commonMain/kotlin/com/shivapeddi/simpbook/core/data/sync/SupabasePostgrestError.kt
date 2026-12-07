@@ -22,8 +22,8 @@ data class SupabaseErrorPayload(
     val msg: String? = null
 ) {
     fun primaryCode(): String? =
-        code?.takeIf { it.isNotBlank() }
-            ?: errorCode?.takeIf { it.isNotBlank() }
+        errorCode?.takeIf { it.isNotBlank() }
+            ?: code?.takeIf { it.isNotBlank() }
             ?: error?.takeIf { it.isNotBlank() }
 
     fun primaryMessage(): String =

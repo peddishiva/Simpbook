@@ -199,6 +199,30 @@ class OutboxPayloadAndAuthClientTest {
         assertTrue(otpExpired is SupabaseClassifiedError.InvalidOtp)
         assertEquals(CloudAuthError.InvalidOtp, otpExpired.toCloudAuthError())
 
+        // Live GoTrue v2 returns numeric HTTP status in `code` alongside semantic `error_code`.
+        val goTrueOtpExpiredWithNumericCode = SupabasePostgrestErrorParser.parse(
+            403,
+            """{"code":403,"error_code":"otp_expired","msg":"Email link is invalid or has expired"}"""
+        )
+        assertTrue(goTrueOtpExpiredWithNumericCode is SupabaseClassifiedError.InvalidOtp)
+        assertEquals("otp_expired", goTrueOtpExpiredWithNumericCode.errorCode)
+        assertEquals(CloudAuthError.InvalidOtp, goTrueOtpExpiredWithNumericCode.toCloudAuthError())
+
+        val goTrueRefreshNotFound = SupabasePostgrestErrorParser.parse(
+            400,
+            """{"code":400,"error_code":"refresh_token_not_found","msg":"Invalid Refresh Token: Refresh Token Not Found"}"""
+        )
+        assertTrue(goTrueRefreshNotFound is SupabaseClassifiedError.AuthenticationRequired)
+        assertEquals("refresh_token_not_found", goTrueRefreshNotFound.errorCode)
+        assertEquals(CloudAuthError.SessionExpired, goTrueRefreshNotFound.toCloudAuthError())
+
+        val goTrueRefreshAlreadyUsed = SupabasePostgrestErrorParser.parse(
+            400,
+            """{"code":400,"error_code":"refresh_token_already_used","msg":"Invalid Refresh Token: Already Used"}"""
+        )
+        assertTrue(goTrueRefreshAlreadyUsed is SupabaseClassifiedError.AuthenticationRequired)
+        assertEquals(CloudAuthError.SessionExpired, goTrueRefreshAlreadyUsed.toCloudAuthError())
+
         val server503 = SupabasePostgrestErrorParser.parse(503, """{"message":"Service Unavailable"}""")
         assertTrue(server503 is SupabaseClassifiedError.TransientServerError)
         assertEquals(

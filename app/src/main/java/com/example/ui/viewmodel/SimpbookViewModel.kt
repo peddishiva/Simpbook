@@ -20,8 +20,10 @@ import com.shivapeddi.simpbook.core.domain.model.TransactionType
 import com.shivapeddi.simpbook.core.domain.model.VoiceInterpretationResult
 import com.shivapeddi.simpbook.core.domain.repository.LedgerRepository
 import com.shivapeddi.simpbook.core.domain.security.PinVerificationResult
+import com.shivapeddi.simpbook.core.data.sync.SupabaseAuthClient
 import com.shivapeddi.simpbook.core.domain.sync.CloudAuthError
 import com.shivapeddi.simpbook.core.domain.sync.CloudAuthException
+import com.shivapeddi.simpbook.core.domain.sync.MerchantAccountStatus
 import com.shivapeddi.simpbook.core.domain.sync.MerchantOwnershipState
 import com.shivapeddi.simpbook.core.domain.sync.SyncFailureReason
 import com.shivapeddi.simpbook.core.domain.sync.SyncMetadata
@@ -74,7 +76,48 @@ sealed interface NotebookOverlay {
     ) : NotebookOverlay
     data object SyncAndBackupSheet : NotebookOverlay
     data object PinSettingsSheet : NotebookOverlay
+    data object CloudAuthSheet : NotebookOverlay
 }
+
+enum class CloudAuthFlowStep {
+    EMAIL_ENTRY,
+    OTP_VERIFICATION,
+    FIRST_BIND_CONFIRMATION
+}
+
+enum class CloudAuthNoticeType {
+    NONE,
+    OTP_SENT,
+    LEDGER_BOUND,
+    SIGN_OUT_COMPLETED,
+    INVALID_EMAIL,
+    INVALID_OR_EXPIRED_OTP,
+    OFFLINE_NETWORK,
+    SESSION_EXPIRED,
+    MERCHANT_MISMATCH,
+    MERCHANT_INACTIVE,
+    AUTHORIZATION_FAILED,
+    NOT_CONFIGURED,
+    GENERIC_ERROR
+}
+
+/**
+ * Transient Cloud Authentication flow state owned by [SimpbookViewModel].
+ *
+ * Security invariant: NEVER stores OTP digits, access tokens, or refresh tokens.
+ */
+data class CloudAuthFlowState(
+    val step: CloudAuthFlowStep = CloudAuthFlowStep.EMAIL_ENTRY,
+    val pendingEmail: String = "",
+    val isRequestingOtp: Boolean = false,
+    val isVerifyingOtp: Boolean = false,
+    val isConfirmingBinding: Boolean = false,
+    val isSigningOut: Boolean = false,
+    val isVerifyingOwnership: Boolean = false,
+    val noticeType: CloudAuthNoticeType = CloudAuthNoticeType.NONE,
+    val noticeDetail: String? = null,
+    val isNoticeError: Boolean = false
+)
 
 /**
  * Feedback banner shown at the top of the notebook page for spoken/text confirmations,
@@ -110,7 +153,10 @@ data class SimpbookUiState(
     val isSyncing: Boolean = false,
     val isCloudOffline: Boolean = false,
     val isCloudSyncConfigured: Boolean = false,
-    val hasVerifiedCloudSyncEvidence: Boolean = false
+    val hasVerifiedCloudSyncEvidence: Boolean = false,
+    val syncMetadata: SyncMetadata = SyncMetadata(),
+    val cloudOwnershipState: MerchantOwnershipState = MerchantOwnershipState.Unauthenticated,
+    val cloudAuthFlow: CloudAuthFlowState = CloudAuthFlowState()
 ) {
     val currentAccount: LedgerAccount?
         get() = accounts.getOrNull(currentPageIndex.coerceIn(0, (accounts.size - 1).coerceAtLeast(0)))
@@ -153,10 +199,15 @@ class SimpbookViewModel(
     private val _filterAccountType = MutableStateFlow<AccountType?>(null)
     private val _isSyncing = MutableStateFlow(false)
     private val _isCloudOffline = MutableStateFlow(false)
+    private val _cloudAuthFlow = MutableStateFlow(CloudAuthFlowState())
     private var voiceInterpretationJob: Job? = null
     private var voiceInterpretationSeq: Long = 0L
     private var manualSyncJob: Job? = null
     private var signOutJob: Job? = null
+    private var otpRequestJob: Job? = null
+    private var otpVerifyJob: Job? = null
+    private var bindingConfirmJob: Job? = null
+    private var ownershipVerifyJob: Job? = null
 
     private data class LedgerCoreSnapshot(
         val accounts: List<LedgerAccount>,
@@ -167,7 +218,9 @@ class SimpbookViewModel(
 
     private data class SyncSignalsSnapshot(
         val isSyncing: Boolean,
-        val isCloudOffline: Boolean
+        val isCloudOffline: Boolean,
+        val ownershipState: MerchantOwnershipState,
+        val cloudAuthFlow: CloudAuthFlowState
     )
 
     private data class MerchantPrefsSnapshot(
@@ -186,8 +239,13 @@ class SimpbookViewModel(
         LedgerCoreSnapshot(accounts, transactions, syncQueue, syncMetadata)
     }
 
-    private val syncSignalsFlow = combine(_isSyncing, _isCloudOffline) { syncing, offline ->
-        SyncSignalsSnapshot(syncing, offline)
+    private val syncSignalsFlow = combine(
+        _isSyncing,
+        _isCloudOffline,
+        cloudOwnershipState,
+        _cloudAuthFlow
+    ) { syncing, offline, ownership, authFlow ->
+        SyncSignalsSnapshot(syncing, offline, ownership, authFlow)
     }
 
     private val merchantPrefsFlow = combine(
@@ -258,14 +316,24 @@ class SimpbookViewModel(
             )
         }
 
+        val isOwnershipBlockingSync = syncSignals.ownershipState is MerchantOwnershipState.MerchantMismatch ||
+            syncSignals.ownershipState is MerchantOwnershipState.RequiresFirstBindConfirmation ||
+            (syncSignals.ownershipState is MerchantOwnershipState.VerifiedMatch && !syncSignals.ownershipState.isSyncAllowed)
+        val isAuthErrorBlockingSync = syncSignals.cloudAuthFlow.noticeType == CloudAuthNoticeType.SESSION_EXPIRED ||
+            syncSignals.cloudAuthFlow.noticeType == CloudAuthNoticeType.MERCHANT_MISMATCH ||
+            syncSignals.cloudAuthFlow.noticeType == CloudAuthNoticeType.MERCHANT_INACTIVE ||
+            syncSignals.cloudAuthFlow.noticeType == CloudAuthNoticeType.AUTHORIZATION_FAILED
+        val isSyncNotBlocked = core.syncMetadata.syncBlockedReason.isNullOrBlank() &&
+            !isOwnershipBlockingSync &&
+            !isAuthErrorBlockingSync
         val hasPositiveQueueEvidence = core.syncQueue.isNotEmpty() &&
             core.syncQueue.all { it.status == SyncStatus.SYNCED && !it.serverReceiptId.isNullOrBlank() }
         val hasPositiveMetadataEvidence = core.syncMetadata.linkedMerchantId != null &&
-            core.syncMetadata.syncBlockedReason.isNullOrBlank() &&
             (core.syncMetadata.lastPullSyncSeq > 0L ||
                 core.syncMetadata.lastPullEpochMs != null ||
                 core.syncMetadata.lastPushEpochMs != null)
         val verifiedSyncEvidence = isCloudSyncConfigured &&
+            isSyncNotBlocked &&
             (hasPositiveQueueEvidence || hasPositiveMetadataEvidence)
 
         val safeIndex = if (core.accounts.isEmpty()) 0 else rawPageIndex.coerceIn(0, core.accounts.size - 1)
@@ -294,7 +362,10 @@ class SimpbookViewModel(
             isSyncing = syncSignals.isSyncing,
             isCloudOffline = syncSignals.isCloudOffline,
             isCloudSyncConfigured = isCloudSyncConfigured,
-            hasVerifiedCloudSyncEvidence = verifiedSyncEvidence
+            hasVerifiedCloudSyncEvidence = verifiedSyncEvidence,
+            syncMetadata = core.syncMetadata,
+            cloudOwnershipState = syncSignals.ownershipState,
+            cloudAuthFlow = syncSignals.cloudAuthFlow
         )
     }.stateIn(
         scope = viewModelScope,
@@ -733,6 +804,24 @@ class SimpbookViewModel(
                             val err = verifyResult.exceptionOrNull()
                             val authErr = (err as? CloudAuthException)?.error
                             _isCloudOffline.value = authErr == CloudAuthError.NetworkFailure
+                            when (authErr) {
+                                CloudAuthError.SessionExpired,
+                                CloudAuthError.CorruptedSessionCleared -> {
+                                    _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                                        noticeType = CloudAuthNoticeType.SESSION_EXPIRED,
+                                        noticeDetail = null,
+                                        isNoticeError = true
+                                    )
+                                }
+                                is CloudAuthError.MerchantNotActive -> {
+                                    _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                                        noticeType = CloudAuthNoticeType.MERCHANT_INACTIVE,
+                                        noticeDetail = authErr.status,
+                                        isNoticeError = true
+                                    )
+                                }
+                                else -> {}
+                            }
                             _assistantBanner.value = when (authErr) {
                                 CloudAuthError.NetworkFailure -> AssistantBannerMessage(
                                     title = "Offline — Saved Locally",
@@ -794,6 +883,47 @@ class SimpbookViewModel(
 
                 val offlineNow = pushSummary.isOffline || (pullSummary?.isOffline == true)
                 _isCloudOffline.value = offlineNow
+
+                val syncFailureReason = pullSummary?.lastFailureReason ?: pushSummary.lastFailureReason
+                when (syncFailureReason) {
+                    SyncFailureReason.AUTHENTICATION_REQUIRED -> {
+                        _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                            noticeType = CloudAuthNoticeType.SESSION_EXPIRED,
+                            noticeDetail = null,
+                            isNoticeError = true
+                        )
+                    }
+                    SyncFailureReason.AUTHORIZATION_FORBIDDEN -> {
+                        _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                            noticeType = CloudAuthNoticeType.AUTHORIZATION_FAILED,
+                            noticeDetail = null,
+                            isNoticeError = true
+                        )
+                    }
+                    SyncFailureReason.MERCHANT_NOT_ACTIVE -> {
+                        _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                            noticeType = CloudAuthNoticeType.MERCHANT_INACTIVE,
+                            noticeDetail = null,
+                            isNoticeError = true
+                        )
+                    }
+                    null -> {
+                        if (!offlineNow && !pushSummary.ownershipBlocked && pullSummary?.ownershipBlocked != true) {
+                            val currentNotice = _cloudAuthFlow.value.noticeType
+                            if (currentNotice == CloudAuthNoticeType.SESSION_EXPIRED ||
+                                currentNotice == CloudAuthNoticeType.AUTHORIZATION_FAILED ||
+                                currentNotice == CloudAuthNoticeType.MERCHANT_INACTIVE
+                            ) {
+                                _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                                    noticeType = CloudAuthNoticeType.NONE,
+                                    noticeDetail = null,
+                                    isNoticeError = false
+                                )
+                            }
+                        }
+                    }
+                    else -> {}
+                }
 
                 val effectiveConflicts = when {
                     pullSummary != null && pullSummary.lastFailureReason == null -> pullSummary.remainingConflictCount
@@ -912,8 +1042,433 @@ class SimpbookViewModel(
         }
     }
 
+    private fun isAnyCloudAuthJobActive(): Boolean =
+        otpRequestJob?.isActive == true ||
+            otpVerifyJob?.isActive == true ||
+            bindingConfirmJob?.isActive == true ||
+            ownershipVerifyJob?.isActive == true ||
+            signOutJob?.isActive == true
+
     /**
-     * Safely signs out of cloud synchronization: cancels any in-flight manual sync job, wipes
+     * Opens the Phase 3B-4 Cloud Authentication modal on the appropriate step
+     * (first-time ledger binding confirmation if awaiting confirmation, else email sign-in).
+     */
+    fun openCloudAuthFlow() {
+        _assistantBanner.value = null
+        val authManager = cloudAuthManager
+        if (authManager == null) {
+            _cloudAuthFlow.value = CloudAuthFlowState(
+                step = CloudAuthFlowStep.EMAIL_ENTRY,
+                noticeType = CloudAuthNoticeType.NOT_CONFIGURED,
+                isNoticeError = true
+            )
+            _activeOverlay.value = NotebookOverlay.CloudAuthSheet
+            return
+        }
+        val currentOwnership = authManager.ownershipState.value
+        val targetStep = when (currentOwnership) {
+            is MerchantOwnershipState.RequiresFirstBindConfirmation -> CloudAuthFlowStep.FIRST_BIND_CONFIRMATION
+            else -> CloudAuthFlowStep.EMAIL_ENTRY
+        }
+        val existingEmail = when (currentOwnership) {
+            is MerchantOwnershipState.RequiresFirstBindConfirmation -> currentOwnership.email
+            else -> _cloudAuthFlow.value.pendingEmail
+        }
+        _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+            step = targetStep,
+            pendingEmail = existingEmail,
+            noticeType = CloudAuthNoticeType.NONE,
+            noticeDetail = null,
+            isNoticeError = false
+        )
+        _activeOverlay.value = NotebookOverlay.CloudAuthSheet
+    }
+
+    fun dismissCloudAuthNotice() {
+        _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+            noticeType = CloudAuthNoticeType.NONE,
+            noticeDetail = null,
+            isNoticeError = false
+        )
+    }
+
+    /**
+     * Returns from OTP entry back to Email entry without making any network request.
+     */
+    fun editCloudAuthEmail() {
+        if (isAnyCloudAuthJobActive()) return
+        _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+            step = CloudAuthFlowStep.EMAIL_ENTRY,
+            noticeType = CloudAuthNoticeType.NONE,
+            noticeDetail = null,
+            isNoticeError = false
+        )
+    }
+
+    /**
+     * Validates [rawEmail] and invokes [CloudAuthManager.requestEmailOtp] with single-flight protection.
+     */
+    fun requestCloudEmailOtp(rawEmail: String) {
+        val authManager = cloudAuthManager ?: run {
+            _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                noticeType = CloudAuthNoticeType.NOT_CONFIGURED,
+                noticeDetail = null,
+                isNoticeError = true
+            )
+            return
+        }
+        if (isAnyCloudAuthJobActive()) return
+
+        val normalizedEmail = rawEmail.trim().lowercase()
+        if (!SupabaseAuthClient.isValidEmail(normalizedEmail)) {
+            _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                pendingEmail = normalizedEmail,
+                noticeType = CloudAuthNoticeType.INVALID_EMAIL,
+                noticeDetail = null,
+                isNoticeError = true
+            )
+            return
+        }
+
+        otpRequestJob = viewModelScope.launch {
+            _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                pendingEmail = normalizedEmail,
+                isRequestingOtp = true,
+                noticeType = CloudAuthNoticeType.NONE,
+                noticeDetail = null,
+                isNoticeError = false
+            )
+            try {
+                val result = authManager.requestEmailOtp(normalizedEmail)
+                result.fold(
+                    onSuccess = {
+                        _isCloudOffline.value = false
+                        _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                            step = CloudAuthFlowStep.OTP_VERIFICATION,
+                            pendingEmail = normalizedEmail,
+                            isRequestingOtp = false,
+                            noticeType = CloudAuthNoticeType.OTP_SENT,
+                            noticeDetail = null,
+                            isNoticeError = false
+                        )
+                    },
+                    onFailure = { err ->
+                        val (noticeType, detail) = classifyCloudAuthFailure(err)
+                        _isCloudOffline.value = noticeType == CloudAuthNoticeType.OFFLINE_NETWORK
+                        _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                            isRequestingOtp = false,
+                            noticeType = noticeType,
+                            noticeDetail = detail,
+                            isNoticeError = true
+                        )
+                    }
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                if (otpRequestJob === coroutineContext[Job]) {
+                    otpRequestJob = null
+                }
+                if (_cloudAuthFlow.value.isRequestingOtp) {
+                    _cloudAuthFlow.value = _cloudAuthFlow.value.copy(isRequestingOtp = false)
+                }
+            }
+        }
+    }
+
+    /**
+     * Validates a 6-digit numeric OTP and invokes [CloudAuthManager.verifyEmailOtpAndBootstrap]
+     * with single-flight protection. Never stores or logs the OTP value.
+     */
+    fun verifyCloudEmailOtp(rawOtpCode: String) {
+        val authManager = cloudAuthManager ?: run {
+            _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                noticeType = CloudAuthNoticeType.NOT_CONFIGURED,
+                noticeDetail = null,
+                isNoticeError = true
+            )
+            return
+        }
+        if (isAnyCloudAuthJobActive()) return
+
+        val email = _cloudAuthFlow.value.pendingEmail.trim().lowercase()
+        if (!SupabaseAuthClient.isValidEmail(email)) {
+            _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                step = CloudAuthFlowStep.EMAIL_ENTRY,
+                noticeType = CloudAuthNoticeType.INVALID_EMAIL,
+                noticeDetail = null,
+                isNoticeError = true
+            )
+            return
+        }
+
+        val cleanOtp = rawOtpCode.trim()
+        if (cleanOtp.length != 6 || !cleanOtp.all { it.isDigit() }) {
+            _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                noticeType = CloudAuthNoticeType.INVALID_OR_EXPIRED_OTP,
+                noticeDetail = null,
+                isNoticeError = true
+            )
+            return
+        }
+
+        otpVerifyJob = viewModelScope.launch {
+            _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                isVerifyingOtp = true,
+                noticeType = CloudAuthNoticeType.NONE,
+                noticeDetail = null,
+                isNoticeError = false
+            )
+            try {
+                val persistedShopName = securityManager.shopNameFlow.first()
+                    .ifBlank { uiState.value.shopName }
+                val persistedLanguage = securityManager.selectedLanguageFlow.first()
+                val result = authManager.verifyEmailOtpAndBootstrap(
+                    email = email,
+                    otpCode = cleanOtp,
+                    shopName = persistedShopName,
+                    preferredLanguage = persistedLanguage.name
+                )
+                result.fold(
+                    onSuccess = { ownership ->
+                        _isCloudOffline.value = false
+                        applyEvaluatedOwnershipToFlow(ownership)
+                    },
+                    onFailure = { err ->
+                        val (noticeType, detail) = classifyCloudAuthFailure(err)
+                        _isCloudOffline.value = noticeType == CloudAuthNoticeType.OFFLINE_NETWORK
+                        _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                            isVerifyingOtp = false,
+                            noticeType = noticeType,
+                            noticeDetail = detail,
+                            isNoticeError = true
+                        )
+                    }
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                if (otpVerifyJob === coroutineContext[Job]) {
+                    otpVerifyJob = null
+                }
+                if (_cloudAuthFlow.value.isVerifyingOtp) {
+                    _cloudAuthFlow.value = _cloudAuthFlow.value.copy(isVerifyingOtp = false)
+                }
+            }
+        }
+    }
+
+    /**
+     * Completes explicit user-confirmed first-time local ledger binding via
+     * [CloudAuthManager.confirmFirstTimeLedgerBinding]. Never invoked automatically.
+     */
+    fun confirmCloudFirstTimeBinding() {
+        val authManager = cloudAuthManager ?: run {
+            _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                noticeType = CloudAuthNoticeType.NOT_CONFIGURED,
+                noticeDetail = null,
+                isNoticeError = true
+            )
+            return
+        }
+        if (isAnyCloudAuthJobActive()) return
+
+        bindingConfirmJob = viewModelScope.launch {
+            _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                isConfirmingBinding = true,
+                noticeType = CloudAuthNoticeType.NONE,
+                noticeDetail = null,
+                isNoticeError = false
+            )
+            try {
+                val result = authManager.confirmFirstTimeLedgerBinding(userConfirmed = true)
+                result.fold(
+                    onSuccess = {
+                        _isCloudOffline.value = false
+                        _cloudAuthFlow.value = CloudAuthFlowState(
+                            step = CloudAuthFlowStep.EMAIL_ENTRY,
+                            pendingEmail = "",
+                            noticeType = CloudAuthNoticeType.LEDGER_BOUND,
+                            noticeDetail = null,
+                            isNoticeError = false
+                        )
+                        if (_activeOverlay.value == NotebookOverlay.CloudAuthSheet) {
+                            _activeOverlay.value = NotebookOverlay.PinSettingsSheet
+                        }
+                    },
+                    onFailure = { err ->
+                        val (noticeType, detail) = classifyCloudAuthFailure(err)
+                        _isCloudOffline.value = noticeType == CloudAuthNoticeType.OFFLINE_NETWORK
+                        _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                            isConfirmingBinding = false,
+                            noticeType = noticeType,
+                            noticeDetail = detail,
+                            isNoticeError = true
+                        )
+                    }
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                if (bindingConfirmJob === coroutineContext[Job]) {
+                    bindingConfirmJob = null
+                }
+                if (_cloudAuthFlow.value.isConfirmingBinding) {
+                    _cloudAuthFlow.value = _cloudAuthFlow.value.copy(isConfirmingBinding = false)
+                }
+            }
+        }
+    }
+
+    /**
+     * Cancels first-time binding confirmation without mutating merchant ownership or financial data.
+     */
+    fun cancelCloudFirstTimeBinding() {
+        if (bindingConfirmJob?.isActive == true) return
+        _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+            noticeType = CloudAuthNoticeType.NONE,
+            noticeDetail = null,
+            isNoticeError = false
+        )
+        if (_activeOverlay.value == NotebookOverlay.CloudAuthSheet) {
+            _activeOverlay.value = NotebookOverlay.PinSettingsSheet
+        }
+    }
+
+    /**
+     * Verifies a restored [MerchantOwnershipState.AuthenticatedUnverified] session online.
+     */
+    fun retryCloudOwnershipVerification() {
+        val authManager = cloudAuthManager ?: run {
+            _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                noticeType = CloudAuthNoticeType.NOT_CONFIGURED,
+                noticeDetail = null,
+                isNoticeError = true
+            )
+            return
+        }
+        if (isAnyCloudAuthJobActive()) return
+
+        ownershipVerifyJob = viewModelScope.launch {
+            _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                isVerifyingOwnership = true,
+                noticeType = CloudAuthNoticeType.NONE,
+                noticeDetail = null,
+                isNoticeError = false
+            )
+            try {
+                val persistedShopName = securityManager.shopNameFlow.first()
+                    .ifBlank { uiState.value.shopName }
+                val persistedLanguage = securityManager.selectedLanguageFlow.first()
+                val result = authManager.verifyAndEvaluateMerchantOwnership(
+                    shopName = persistedShopName,
+                    preferredLanguage = persistedLanguage.name
+                )
+                result.fold(
+                    onSuccess = { ownership ->
+                        _isCloudOffline.value = false
+                        applyEvaluatedOwnershipToFlow(ownership)
+                    },
+                    onFailure = { err ->
+                        val (noticeType, detail) = classifyCloudAuthFailure(err)
+                        _isCloudOffline.value = noticeType == CloudAuthNoticeType.OFFLINE_NETWORK
+                        _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                            isVerifyingOwnership = false,
+                            noticeType = noticeType,
+                            noticeDetail = detail,
+                            isNoticeError = true
+                        )
+                    }
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                if (ownershipVerifyJob === coroutineContext[Job]) {
+                    ownershipVerifyJob = null
+                }
+                if (_cloudAuthFlow.value.isVerifyingOwnership) {
+                    _cloudAuthFlow.value = _cloudAuthFlow.value.copy(isVerifyingOwnership = false)
+                }
+            }
+        }
+    }
+
+    private fun applyEvaluatedOwnershipToFlow(ownership: MerchantOwnershipState) {
+        when (ownership) {
+            is MerchantOwnershipState.RequiresFirstBindConfirmation -> {
+                val inactive = ownership.verifiedMerchant.accountStatus != MerchantAccountStatus.ACTIVE
+                _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                    step = CloudAuthFlowStep.FIRST_BIND_CONFIRMATION,
+                    pendingEmail = ownership.email,
+                    isVerifyingOtp = false,
+                    isVerifyingOwnership = false,
+                    noticeType = if (inactive) CloudAuthNoticeType.MERCHANT_INACTIVE else CloudAuthNoticeType.NONE,
+                    noticeDetail = if (inactive) ownership.verifiedMerchant.accountStatus.name else null,
+                    isNoticeError = inactive
+                )
+                _activeOverlay.value = NotebookOverlay.CloudAuthSheet
+            }
+            is MerchantOwnershipState.VerifiedMatch -> {
+                val isActive = ownership.isSyncAllowed
+                _cloudAuthFlow.value = CloudAuthFlowState(
+                    step = CloudAuthFlowStep.EMAIL_ENTRY,
+                    pendingEmail = "",
+                    noticeType = if (isActive) CloudAuthNoticeType.NONE else CloudAuthNoticeType.MERCHANT_INACTIVE,
+                    noticeDetail = if (isActive) null else ownership.verifiedMerchant.accountStatus.name,
+                    isNoticeError = !isActive
+                )
+                if (_activeOverlay.value == NotebookOverlay.CloudAuthSheet) {
+                    _activeOverlay.value = NotebookOverlay.PinSettingsSheet
+                }
+            }
+            is MerchantOwnershipState.MerchantMismatch -> {
+                _cloudAuthFlow.value = CloudAuthFlowState(
+                    step = CloudAuthFlowStep.EMAIL_ENTRY,
+                    pendingEmail = "",
+                    noticeType = CloudAuthNoticeType.MERCHANT_MISMATCH,
+                    noticeDetail = null,
+                    isNoticeError = true
+                )
+                if (_activeOverlay.value == NotebookOverlay.CloudAuthSheet) {
+                    _activeOverlay.value = NotebookOverlay.PinSettingsSheet
+                }
+            }
+            is MerchantOwnershipState.AuthenticatedUnverified,
+            MerchantOwnershipState.Unauthenticated -> {
+                _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                    isVerifyingOtp = false,
+                    isVerifyingOwnership = false
+                )
+            }
+        }
+    }
+
+    private fun classifyCloudAuthFailure(err: Throwable): Pair<CloudAuthNoticeType, String?> {
+        val authErr = (err as? CloudAuthException)?.error
+        return when (authErr) {
+            CloudAuthError.NotConfigured -> CloudAuthNoticeType.NOT_CONFIGURED to null
+            CloudAuthError.InvalidEmail -> CloudAuthNoticeType.INVALID_EMAIL to null
+            CloudAuthError.InvalidOtp -> CloudAuthNoticeType.INVALID_OR_EXPIRED_OTP to null
+            CloudAuthError.NetworkFailure -> CloudAuthNoticeType.OFFLINE_NETWORK to null
+            CloudAuthError.SessionExpired,
+            CloudAuthError.CorruptedSessionCleared -> CloudAuthNoticeType.SESSION_EXPIRED to null
+            is CloudAuthError.MerchantMismatch -> CloudAuthNoticeType.MERCHANT_MISMATCH to null
+            is CloudAuthError.MerchantNotActive -> CloudAuthNoticeType.MERCHANT_INACTIVE to authErr.status
+            CloudAuthError.FirstBindConfirmationRequired ->
+                CloudAuthNoticeType.GENERIC_ERROR to err.message
+            CloudAuthError.BootstrapIdentityMismatch ->
+                CloudAuthNoticeType.AUTHORIZATION_FAILED to null
+            is CloudAuthError.ServerError -> when (authErr.httpStatus) {
+                401 -> CloudAuthNoticeType.SESSION_EXPIRED to null
+                403 -> CloudAuthNoticeType.AUTHORIZATION_FAILED to null
+                else -> CloudAuthNoticeType.GENERIC_ERROR to err.message
+            }
+            null -> CloudAuthNoticeType.GENERIC_ERROR to err.localizedMessage
+        }
+    }
+
+    /**
+     * Safely signs out of cloud synchronization: cancels any in-flight manual sync or auth job, wipes
      * encrypted local tokens via [CloudAuthManager.signOut], and preserves `linkedMerchantId`
      * and all local offline ledger data intact.
      */
@@ -924,9 +1479,38 @@ class SimpbookViewModel(
         }
         manualSyncJob?.cancel()
         manualSyncJob = null
+        otpRequestJob?.cancel()
+        otpRequestJob = null
+        otpVerifyJob?.cancel()
+        otpVerifyJob = null
+        bindingConfirmJob?.cancel()
+        bindingConfirmJob = null
+        ownershipVerifyJob?.cancel()
+        ownershipVerifyJob = null
         signOutJob = viewModelScope.launch {
+            _cloudAuthFlow.value = _cloudAuthFlow.value.copy(
+                isRequestingOtp = false,
+                isVerifyingOtp = false,
+                isConfirmingBinding = false,
+                isVerifyingOwnership = false,
+                isSigningOut = true,
+                noticeType = CloudAuthNoticeType.NONE,
+                noticeDetail = null,
+                isNoticeError = false
+            )
             try {
                 authManager.signOut()
+                _cloudAuthFlow.value = CloudAuthFlowState(
+                    step = CloudAuthFlowStep.EMAIL_ENTRY,
+                    pendingEmail = "",
+                    isSigningOut = false,
+                    noticeType = CloudAuthNoticeType.SIGN_OUT_COMPLETED,
+                    noticeDetail = null,
+                    isNoticeError = false
+                )
+                if (_activeOverlay.value == NotebookOverlay.CloudAuthSheet) {
+                    _activeOverlay.value = NotebookOverlay.PinSettingsSheet
+                }
                 _assistantBanner.value = AssistantBannerMessage(
                     title = "Signed Out of Cloud Sync",
                     body = "Cloud session cleared. All local Bahi Khata records remain safely stored on this device.",
@@ -937,6 +1521,9 @@ class SimpbookViewModel(
             } finally {
                 if (signOutJob === coroutineContext[Job]) {
                     signOutJob = null
+                }
+                if (_cloudAuthFlow.value.isSigningOut) {
+                    _cloudAuthFlow.value = _cloudAuthFlow.value.copy(isSigningOut = false)
                 }
             }
         }
@@ -1070,6 +1657,14 @@ class SimpbookViewModel(
         manualSyncJob = null
         signOutJob?.cancel()
         signOutJob = null
+        otpRequestJob?.cancel()
+        otpRequestJob = null
+        otpVerifyJob?.cancel()
+        otpVerifyJob = null
+        bindingConfirmJob?.cancel()
+        bindingConfirmJob = null
+        ownershipVerifyJob?.cancel()
+        ownershipVerifyJob = null
         speechService.shutdown()
         onCloseCloudRuntime()
     }

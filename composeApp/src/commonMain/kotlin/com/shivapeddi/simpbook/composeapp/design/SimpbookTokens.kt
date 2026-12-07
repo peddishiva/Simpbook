@@ -47,6 +47,37 @@ data class SimpbookColors(
     val scrim: Color = Color(0x52111315)
 )
 
+val DarkSimpbookColors = SimpbookColors(
+    canvasBackground = Color(0xFF101214),
+    ledgerSurface = Color(0xFF181B1F),
+    ledgerSubtleSurface = Color(0xFF1F2329),
+    searchFieldSurface = Color(0xFF23282F),
+    elevatedOverlaySurface = Color(0xFF1C2026),
+    inkPrimary = Color(0xFFF3F5F7),
+    inkSecondary = Color(0xFFB3BAC3),
+    inkTertiary = Color(0xFF838C96),
+    inkOnDark = Color(0xFF111315),
+    ruleHairline = Color(0xFF292E36),
+    recordDivider = Color(0xFF343B44),
+    pageBorder = Color(0xFF2E343D),
+    accentPrimary = Color(0xFFF2F4F7),
+    accentBlue = Color(0xFF58A6FF),
+    accentBlueSoft = Color(0xFF16283B),
+    creditInk = Color(0xFFF87171),
+    creditSoftBg = Color(0xFF321A1D),
+    creditBorder = Color(0xFF5B282E),
+    paymentInk = Color(0xFF4ADE80),
+    paymentSoftBg = Color(0xFF142D20),
+    paymentBorder = Color(0xFF234F37),
+    warningInk = Color(0xFFFBBF24),
+    warningSoftBg = Color(0xFF332712),
+    warningBorder = Color(0xFF59431C),
+    highlightBg = Color(0xFF594A12),
+    highlightInk = Color(0xFFFEF08A),
+    dockSurface = Color(0xFF16191D),
+    scrim = Color(0x80000000)
+)
+
 @Immutable
 data class SimpbookSpacing(
     val xs: Dp = 4.dp,

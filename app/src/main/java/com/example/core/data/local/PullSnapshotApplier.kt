@@ -54,7 +54,7 @@ internal object PullSnapshotApplier {
             dedupAuditLogs = dedupAuditLogs
         )
 
-        val pendingAccountConflicts = applyAccounts(
+        applyAccounts(
             dao = dao,
             dedupAccounts = dedupAccounts,
             localAccounts = localAccounts,
@@ -106,8 +106,7 @@ internal object PullSnapshotApplier {
         )
 
         val remainingConflicts = localTransactions.values.count { it.syncStatus == SyncStatus.CONFLICT.name } +
-            localAccounts.values.count { it.syncStatus == SyncStatus.CONFLICT.name } +
-            pendingAccountConflicts
+            localAccounts.values.count { it.syncStatus == SyncStatus.CONFLICT.name }
 
         return PullApplyOutcome(
             appliedAccountCount = dedupAccounts.size,
@@ -203,11 +202,10 @@ internal object PullSnapshotApplier {
         localAccounts: MutableMap<String, AccountEntity>,
         queueEntries: List<SyncQueueEntity>,
         fetchedAtEpochMs: Long
-    ): Int {
-        if (dedupAccounts.isEmpty()) return 0
+    ) {
+        if (dedupAccounts.isEmpty()) return
 
         val pulledById = dedupAccounts.associateBy { it.id }
-        val conflictIds = HashSet<String>()
         val targetMergedAccounts = LinkedHashMap<String, AccountEntity>(dedupAccounts.size)
 
         for (cloudAcc in dedupAccounts) {
@@ -216,7 +214,6 @@ internal object PullSnapshotApplier {
                 it.idempotencyKey == cloudAcc.idempotencyKey && it.id != cloudAcc.id
             }
             if (existingByIdem != null) {
-                conflictIds.add(existingByIdem.id)
                 val conflicted = existingByIdem.copy(syncStatus = SyncStatus.CONFLICT.name)
                 dao.upsertAccount(conflicted)
                 localAccounts[conflicted.id] = conflicted
@@ -237,7 +234,6 @@ internal object PullSnapshotApplier {
                     existingById.openingBalancePaise != cloudAcc.openingBalancePaise ||
                     existingById.createdAtEpochMs != cloudAcc.createdAtEpochMs
                 if (coreMismatch && existingById.syncStatus != SyncStatus.SYNCED.name) {
-                    conflictIds.add(existingById.id)
                     val conflicted = existingById.copy(syncStatus = SyncStatus.CONFLICT.name)
                     dao.upsertAccount(conflicted)
                     localAccounts[conflicted.id] = conflicted
@@ -291,11 +287,14 @@ internal object PullSnapshotApplier {
                 )
             }
         }
+        // Include every local account not being merged (including quarantined conflictIds) so that
+        // any conflicted account whose pageNumber is claimed by a valid merged cloud account receives
+        // a valid positive replacement page, while uncollided accounts keep their existing positive page.
         val remainingLocal = localAccounts.values.filter {
-            it.id !in targetMergedAccounts && it.id !in conflictIds
+            it.id !in targetMergedAccounts
         }
         for (local in remainingLocal) {
-            if (!reservedPages.contains(local.pageNumber)) {
+            if (local.pageNumber > 0 && !reservedPages.contains(local.pageNumber)) {
                 reservedPages.add(local.pageNumber)
             } else {
                 var candidate = maxOf(
@@ -310,12 +309,13 @@ internal object PullSnapshotApplier {
             }
         }
 
+        // Only move accounts to a temporary negative page if they have a guaranteed positive
+        // destination page in targetMergedAccounts or pageUpdatesNeeded; never strand a row at < 1.
         val usedTempPages = HashSet<Int>()
         var tempPage = -1
         for ((id, oldAcc) in localAccounts) {
             val newPage = targetMergedAccounts[id]?.pageNumber ?: pageUpdatesNeeded[id]
-            val conflictsWithIncoming = pulledById.values.any { it.id != id && it.pageNumber == oldAcc.pageNumber }
-            if ((newPage != null && newPage != oldAcc.pageNumber) || conflictsWithIncoming) {
+            if (newPage != null && newPage != oldAcc.pageNumber) {
                 while (localAccounts.values.any { it.pageNumber == tempPage } || !usedTempPages.add(tempPage)) {
                     tempPage--
                 }
@@ -356,7 +356,6 @@ internal object PullSnapshotApplier {
             }
         }
 
-        return conflictIds.size
     }
 
     private data class TxApplyResult(

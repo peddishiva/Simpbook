@@ -191,6 +191,77 @@ data class FeedbackBannerUi(
 )
 
 @Immutable
+enum class CloudAuthStep {
+    EMAIL_ENTRY,
+    OTP_VERIFICATION,
+    FIRST_BIND_CONFIRMATION
+}
+
+@Immutable
+enum class CloudAuthStatusKind {
+    NOT_CONFIGURED,
+    SIGNED_OUT,
+    AUTHENTICATED_UNVERIFIED,
+    AWAITING_BIND_CONFIRMATION,
+    BOUND_AND_READY,
+    SESSION_EXPIRED,
+    MERCHANT_MISMATCH,
+    MERCHANT_INACTIVE,
+    AUTHORIZATION_FAILED,
+    SYNC_BLOCKED
+}
+
+@Immutable
+enum class CloudAuthNoticeKind {
+    NONE,
+    OTP_SENT,
+    LEDGER_BOUND,
+    SIGN_OUT_COMPLETED,
+    INVALID_EMAIL,
+    INVALID_OR_EXPIRED_OTP,
+    OFFLINE_NETWORK,
+    SESSION_EXPIRED,
+    MERCHANT_MISMATCH,
+    MERCHANT_INACTIVE,
+    AUTHORIZATION_FAILED,
+    NOT_CONFIGURED,
+    GENERIC_ERROR
+}
+
+/**
+ * Presentation model for Phase 3B-4 Cloud Authentication & Account Status.
+ *
+ * Security invariant: NEVER contains OTP codes, access tokens, refresh tokens, or service keys.
+ */
+@Immutable
+data class CloudAccountUiState(
+    val isBackendConfigured: Boolean = false,
+    val statusKind: CloudAuthStatusKind = CloudAuthStatusKind.NOT_CONFIGURED,
+    val isSignedIn: Boolean = false,
+    val isSyncAvailable: Boolean = false,
+    val isSyncBlocked: Boolean = false,
+    val authenticatedEmail: String? = null,
+    val isLedgerBound: Boolean = false,
+    val merchantAccountStatus: String? = null,
+    val formattedLastSyncTime: String? = null,
+    val syncBlockedReason: String? = null,
+    val step: CloudAuthStep = CloudAuthStep.EMAIL_ENTRY,
+    val pendingOtpEmail: String = "",
+    val pendingBindShopName: String? = null,
+    val isRequestingOtp: Boolean = false,
+    val isVerifyingOtp: Boolean = false,
+    val isConfirmingBinding: Boolean = false,
+    val isSigningOut: Boolean = false,
+    val isVerifyingOwnership: Boolean = false,
+    val noticeKind: CloudAuthNoticeKind = CloudAuthNoticeKind.NONE,
+    val noticeDetail: String? = null,
+    val isNoticeError: Boolean = false
+) {
+    val isBusy: Boolean
+        get() = isRequestingOtp || isVerifyingOtp || isConfirmingBinding || isSigningOut || isVerifyingOwnership
+}
+
+@Immutable
 sealed interface LedgerOverlayUi {
     data object None : LedgerOverlayUi
     data object AccountDirectory : LedgerOverlayUi
@@ -216,6 +287,7 @@ sealed interface LedgerOverlayUi {
     ) : LedgerOverlayUi
     data object SyncQueue : LedgerOverlayUi
     data object Settings : LedgerOverlayUi
+    data object CloudAuth : LedgerOverlayUi
 }
 
 @Immutable
@@ -238,7 +310,8 @@ data class LedgerScreenUiState(
     val activeOverlay: LedgerOverlayUi = LedgerOverlayUi.None,
     val isDebugBuild: Boolean = false,
     val cloudSyncState: LedgerCloudSyncState = LedgerCloudSyncState.PENDING,
-    val isSyncing: Boolean = false
+    val isSyncing: Boolean = false,
+    val cloudAccount: CloudAccountUiState = CloudAccountUiState()
 ) {
     val currentPage: LedgerAccountPageUi?
         get() = pages.getOrNull(currentPageIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0)))
@@ -298,5 +371,14 @@ data class LedgerCallbacks(
     val onDisablePin: () -> Unit = {},
     val onLockNow: () -> Unit = {},
     val onUnlockWithPin: (enteredPin: String, onError: (String) -> Unit) -> Unit = { _, _ -> },
-    val onLoadDevDemoData: () -> Unit = {}
+    val onLoadDevDemoData: () -> Unit = {},
+    val onOpenCloudAuth: () -> Unit = {},
+    val onRequestCloudOtp: (email: String) -> Unit = {},
+    val onVerifyCloudOtp: (otpCode: String) -> Unit = {},
+    val onEditCloudAuthEmail: () -> Unit = {},
+    val onConfirmFirstTimeBinding: () -> Unit = {},
+    val onCancelFirstTimeBinding: () -> Unit = {},
+    val onRetryCloudVerification: () -> Unit = {},
+    val onSignOutCloud: () -> Unit = {},
+    val onDismissCloudAuthNotice: () -> Unit = {}
 )

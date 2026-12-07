@@ -6,6 +6,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import com.example.core.data.security.MerchantSecurityController
+import com.example.core.data.sync.CloudAuthManager
 import com.example.core.platform.speech.SpeechController
 import com.example.core.platform.speech.SpeechListenState
 import com.example.ui.adapter.SimpbookUiStateMapper
@@ -28,11 +29,19 @@ import com.shivapeddi.simpbook.core.domain.model.TransactionType
 import com.shivapeddi.simpbook.core.domain.model.VoiceInterpretationResult
 import com.shivapeddi.simpbook.core.domain.repository.LedgerRepository
 import com.shivapeddi.simpbook.core.domain.security.PinVerificationResult
+import com.shivapeddi.simpbook.core.domain.sync.CloudAuthProvider
+import com.shivapeddi.simpbook.core.domain.sync.CloudAuthSession
+import com.shivapeddi.simpbook.core.domain.sync.CloudSessionReadResult
+import com.shivapeddi.simpbook.core.domain.sync.CloudSessionStore
+import com.shivapeddi.simpbook.core.domain.sync.MerchantAccountStatus
+import com.shivapeddi.simpbook.core.domain.sync.MerchantBootstrapProvider
 import com.shivapeddi.simpbook.core.domain.sync.SyncBatchSummary
 import com.shivapeddi.simpbook.core.domain.sync.SyncConflictDetailCodec
 import com.shivapeddi.simpbook.core.domain.sync.SyncMetadata
+import com.shivapeddi.simpbook.core.domain.sync.SyncMetadataStore
 import com.shivapeddi.simpbook.core.domain.sync.SyncPullSummary
 import com.shivapeddi.simpbook.core.domain.sync.SyncTriggerMode
+import com.shivapeddi.simpbook.core.domain.sync.VerifiedMerchantProfile
 import com.shivapeddi.simpbook.core.domain.voice.VoiceIntentInterpreter
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -200,6 +209,74 @@ class SimpbookUiSyncStateTest {
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun blockedSyncMetadataNeverReportsSyncedEvenWhenAllQueueItemsHaveReceipts() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val repo = FakeSyncRepo(account).apply {
+                syncQueueFlow.value = listOf(
+                    queueItem(
+                        status = SyncStatus.SYNCED,
+                        receiptId = "11111111-1111-4111-8111-111111111111"
+                    )
+                )
+                syncMetaFlow.value = SyncMetadata(
+                    linkedMerchantId = "m_1",
+                    lastPullSyncSeq = 5L,
+                    lastPullEpochMs = 2_000L,
+                    syncBlockedReason = null
+                )
+            }
+            val authManager = CloudAuthManager(
+                sessionStore = EmptySessionStore(),
+                authProvider = NoOpAuthProvider(),
+                bootstrapProvider = NoOpBootstrapProvider(),
+                syncMetadataStore = InMemorySyncMetadataStore()
+            )
+            val vm = SimpbookViewModel(
+                repository = repo,
+                voiceInterpreter = FakeVoice(),
+                speechService = FakeSpeech(),
+                securityManager = FakeSecurity(),
+                isDebugBuild = true,
+                cloudAuthManager = authManager
+            )
+            val collector = launch { vm.uiState.collect {} }
+            advanceUntilIdle()
+
+            // Unblocked with verified receipt + pull cursor -> truthfully SYNCED
+            assertEquals(true, vm.uiState.value.hasVerifiedCloudSyncEvidence)
+            assertEquals(
+                LedgerCloudSyncState.SYNCED,
+                SimpbookUiStateMapper.mapToSharedUiState(vm.uiState.value).cloudSyncState
+            )
+
+            // Blocked due to merchant mismatch while historical queue rows remain SYNCED -> NEVER SYNCED!
+            repo.syncMetaFlow.value = repo.syncMetaFlow.value.copy(syncBlockedReason = "MERCHANT_MISMATCH")
+            advanceUntilIdle()
+            assertEquals(false, vm.uiState.value.hasVerifiedCloudSyncEvidence)
+            assertEquals(
+                LedgerCloudSyncState.PENDING,
+                SimpbookUiStateMapper.mapToSharedUiState(vm.uiState.value).cloudSyncState
+            )
+
+            // Blocked due to inactive merchant -> NEVER SYNCED!
+            repo.syncMetaFlow.value = repo.syncMetaFlow.value.copy(syncBlockedReason = "MERCHANT_NOT_ACTIVE")
+            advanceUntilIdle()
+            assertEquals(false, vm.uiState.value.hasVerifiedCloudSyncEvidence)
+            assertEquals(
+                LedgerCloudSyncState.PENDING,
+                SimpbookUiStateMapper.mapToSharedUiState(vm.uiState.value).cloudSyncState
+            )
+
+            collector.cancel()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
     private fun queueItem(
         status: SyncStatus,
         lastError: String? = null,
@@ -220,7 +297,8 @@ class SimpbookUiSyncStateTest {
 
     private class FakeSyncRepo(acc: LedgerAccount) : LedgerRepository {
         private val accounts = MutableStateFlow(listOf(acc))
-        private val syncMeta = MutableStateFlow(SyncMetadata(linkedMerchantId = "m_1", lastPullSyncSeq = 0L))
+        val syncQueueFlow = MutableStateFlow<List<SyncQueueEntry>>(emptyList())
+        val syncMetaFlow = MutableStateFlow(SyncMetadata(linkedMerchantId = "m_1", lastPullSyncSeq = 0L))
         var pullGate: CompletableDeferred<Unit>? = null
 
         override val isPullSyncConfigured: Boolean = true
@@ -228,8 +306,8 @@ class SimpbookUiSyncStateTest {
         override fun observeTransactionsForAccount(accountId: String): Flow<List<LedgerTransaction>> = MutableStateFlow(emptyList())
         override fun observeAllTransactions(): Flow<List<LedgerTransaction>> = MutableStateFlow(emptyList())
         override fun observeAuditLogsForAccount(accountId: String): Flow<List<AuditLogEntry>> = MutableStateFlow(emptyList())
-        override fun observeSyncQueue(): Flow<List<SyncQueueEntry>> = MutableStateFlow(emptyList())
-        override fun observeSyncMetadata(): Flow<SyncMetadata> = syncMeta
+        override fun observeSyncQueue(): Flow<List<SyncQueueEntry>> = syncQueueFlow
+        override fun observeSyncMetadata(): Flow<SyncMetadata> = syncMetaFlow
         override suspend fun getAccountById(accountId: String): LedgerAccount? = accounts.value.firstOrNull()
         override suspend fun findAccountByNameFuzzy(query: String): LedgerAccount? = null
         override suspend fun createAccount(name: String, phoneNumber: String, accountType: AccountType, openingBalancePaise: Long, villageOrNotes: String): Result<LedgerAccount> = Result.failure(UnsupportedOperationException())
@@ -296,5 +374,41 @@ class SimpbookUiSyncStateTest {
         override suspend fun disablePin() {}
         override suspend fun verifyPinDetailed(enteredPin: String) = PinVerificationResult.CredentialUnavailable
         override suspend fun verifyPin(enteredPin: String) = false
+    }
+
+    private class EmptySessionStore : CloudSessionStore {
+        override suspend fun readSession(): CloudSessionReadResult = CloudSessionReadResult.Empty
+        override suspend fun saveSession(session: CloudAuthSession) {}
+        override suspend fun clearSession() {}
+    }
+
+    private class NoOpAuthProvider : CloudAuthProvider {
+        override suspend fun sendEmailOtp(email: String) = Result.success(Unit)
+        override suspend fun verifyEmailOtp(email: String, otpCode: String): Result<CloudAuthSession> =
+            Result.failure(UnsupportedOperationException())
+        override suspend fun refreshSession(refreshToken: String): Result<CloudAuthSession> =
+            Result.failure(UnsupportedOperationException())
+        override suspend fun signOut(accessToken: String) = Result.success(Unit)
+    }
+
+    private class NoOpBootstrapProvider : MerchantBootstrapProvider {
+        override suspend fun bootstrapMerchant(accessToken: String, shopName: String, preferredLanguage: String) =
+            Result.success(
+                VerifiedMerchantProfile(
+                    merchantId = "m_1",
+                    shopName = shopName,
+                    preferredLanguage = preferredLanguage,
+                    accountStatus = MerchantAccountStatus.ACTIVE,
+                    lastSyncSeq = 0L
+                )
+            )
+    }
+
+    private class InMemorySyncMetadataStore : SyncMetadataStore {
+        private var metadata = SyncMetadata()
+        override suspend fun getSyncMetadata(): SyncMetadata = metadata
+        override suspend fun bindFirstMerchant(merchantId: String, accountStatus: String, verifiedEpochMs: Long) {}
+        override suspend fun updateVerifiedMerchantStatus(accountStatus: String, verifiedEpochMs: Long) {}
+        override suspend fun markSyncBlocked(reason: String?) { metadata = metadata.copy(syncBlockedReason = reason) }
     }
 }

@@ -69,6 +69,7 @@ import androidx.compose.ui.unit.sp
 import com.shivapeddi.simpbook.composeapp.components.AccountDirectoryOverlay
 import com.shivapeddi.simpbook.composeapp.components.AuditCorrectionOverlay
 import com.shivapeddi.simpbook.composeapp.components.AuditHistoryOverlay
+import com.shivapeddi.simpbook.composeapp.components.CloudAuthOverlay
 import com.shivapeddi.simpbook.composeapp.components.CreateAccountOverlay
 import com.shivapeddi.simpbook.composeapp.components.CustomerLedgerPage
 import com.shivapeddi.simpbook.composeapp.components.ManualEntryOverlay
@@ -442,6 +443,8 @@ fun SimpbookLedgerRoot(
                 shopName = uiState.shopName,
                 isPinEnabled = uiState.isPinEnabled,
                 isVoiceResponseEnabled = uiState.isVoiceResponseEnabled,
+                language = uiState.language,
+                cloudAccount = uiState.cloudAccount,
                 canLoadDevDemoData = uiState.isDebugBuild && uiState.pages.isEmpty(),
                 feedbackBanner = uiState.feedbackBanner,
                 onDismissFeedback = callbacks.onDismissBanner,
@@ -450,6 +453,24 @@ fun SimpbookLedgerRoot(
                 onDisablePin = callbacks.onDisablePin,
                 onLockNow = callbacks.onLockNow,
                 onToggleVoiceResponse = callbacks.onToggleVoiceResponse,
+                onOpenCloudAuth = callbacks.onOpenCloudAuth,
+                onRetryCloudVerification = callbacks.onRetryCloudVerification,
+                onSignOutCloud = callbacks.onSignOutCloud,
+                onDismissCloudAuthNotice = callbacks.onDismissCloudAuthNotice,
+                onDismiss = callbacks.onCloseOverlay
+            )
+        }
+
+        LedgerOverlayUi.CloudAuth -> {
+            CloudAuthOverlay(
+                cloudAccount = uiState.cloudAccount,
+                language = uiState.language,
+                onRequestOtp = callbacks.onRequestCloudOtp,
+                onVerifyOtp = callbacks.onVerifyCloudOtp,
+                onEditEmail = callbacks.onEditCloudAuthEmail,
+                onConfirmFirstTimeBinding = callbacks.onConfirmFirstTimeBinding,
+                onCancelFirstTimeBinding = callbacks.onCancelFirstTimeBinding,
+                onDismissNotice = callbacks.onDismissCloudAuthNotice,
                 onDismiss = callbacks.onCloseOverlay
             )
         }
