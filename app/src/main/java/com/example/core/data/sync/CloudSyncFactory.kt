@@ -9,6 +9,7 @@ import com.example.core.data.local.SimpbookDao
 import com.example.core.data.local.SimpbookDatabase
 import com.example.core.data.local.SimpbookPullPersistenceDao
 import com.example.core.data.local.SimpbookSyncPersistenceDao
+import com.example.core.data.local.SimpbookTransactionMutationDao
 import com.example.core.data.repository.LedgerRepositoryImpl
 import com.example.core.data.security.EncryptedCloudSessionStore
 import com.shivapeddi.simpbook.core.data.sync.SupabaseConfig
@@ -209,6 +210,7 @@ object CloudSyncFactory {
         syncPersistenceDao = database.syncPersistenceDao(),
         cloudSyncRuntime = cloudSyncRuntime,
         pullPersistenceCoordinator = database.pullPersistenceDao(),
+        transactionMutationDao = database.transactionMutationDao(),
         clock = clock
     )
 
@@ -217,6 +219,7 @@ object CloudSyncFactory {
         syncPersistenceDao: SimpbookSyncPersistenceDao,
         cloudSyncRuntime: CloudSyncRuntime,
         pullPersistenceCoordinator: PullPersistenceCoordinator? = null,
+        transactionMutationDao: SimpbookTransactionMutationDao? = null,
         clock: () -> Long = { System.currentTimeMillis() }
     ): LedgerRepositoryImpl = LedgerRepositoryImpl(
         dao = dao,
@@ -224,7 +227,8 @@ object CloudSyncFactory {
         clock = clock,
         syncPersistenceDao = syncPersistenceDao,
         remotePullGateway = cloudSyncRuntime.pullGateway,
-        pullPersistenceCoordinator = pullPersistenceCoordinator
+        pullPersistenceCoordinator = pullPersistenceCoordinator,
+        transactionMutationDao = transactionMutationDao
     )
 
     private fun isNetworkConnected(context: Context): Boolean {

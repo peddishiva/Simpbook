@@ -51,6 +51,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -449,7 +450,8 @@ fun ManualEntryOverlay(
             ) {
                 OverlayHeader(
                     title = account.name,
-                    subtitle = "${LedgerStrings.pageLabel(account.pageNumber, language)} · Explicit confirmation required",
+                    subtitle = LedgerStrings.manualEntrySubtitle(account.pageNumber, language),
+                    closeContentDescription = LedgerStrings.closeContentDescription(language),
                     onClose = onDismiss
                 )
 
@@ -507,7 +509,7 @@ fun ManualEntryOverlay(
                 ) {
                     Row(modifier = Modifier.padding(3.dp)) {
                         ModeSegmentButton(
-                            label = "Quick Entry",
+                            label = LedgerStrings.quickEntryModeLabel(language),
                             selected = !isItemizedMode,
                             onClick = { isItemizedMode = false },
                             modifier = Modifier
@@ -515,7 +517,7 @@ fun ManualEntryOverlay(
                                 .testTag("mode_quick_entry")
                         )
                         ModeSegmentButton(
-                            label = "Itemized Products",
+                            label = LedgerStrings.itemizedProductsModeLabel(language),
                             selected = isItemizedMode,
                             onClick = { isItemizedMode = true },
                             modifier = Modifier
@@ -534,8 +536,8 @@ fun ManualEntryOverlay(
                             amountRupeesText = it
                             errorMessage = null
                         },
-                        label = "Amount (₹)",
-                        placeholder = "e.g. 599 or 340.50",
+                        label = LedgerStrings.amountRupeesLabel(language),
+                        placeholder = LedgerStrings.amountRupeesPlaceholder(language),
                         keyboardType = KeyboardType.Decimal,
                         modifier = Modifier.testTag("manual_amount_input")
                     )
@@ -545,16 +547,16 @@ fun ManualEntryOverlay(
                     MinimalOutlinedField(
                         value = categoryOrDesc,
                         onValueChange = { categoryOrDesc = it },
-                        label = "Description / Particulars",
-                        placeholder = "e.g. Groceries, Atta 10kg, Cash Jama",
+                        label = LedgerStrings.descriptionParticularsLabel(language),
+                        placeholder = LedgerStrings.descriptionParticularsPlaceholder(language),
                         modifier = Modifier.testTag("manual_description_input")
                     )
                 } else {
                     MinimalOutlinedField(
                         value = categoryOrDesc,
                         onValueChange = { categoryOrDesc = it },
-                        label = "Bill Category (Optional)",
-                        placeholder = "e.g. Groceries",
+                        label = LedgerStrings.billCategoryOptionalLabel(language),
+                        placeholder = LedgerStrings.billCategoryPlaceholder(language),
                         modifier = Modifier.testTag("itemized_category_input")
                     )
 
@@ -574,7 +576,7 @@ fun ManualEntryOverlay(
                                     draftItems[idx] = draft.copy(name = updated)
                                     errorMessage = null
                                 },
-                                label = { Text("${idx + 1}. Item", fontSize = 11.sp) },
+                                label = { Text(LedgerStrings.itemNumberLabel(idx + 1, language), fontSize = 11.sp) },
                                 singleLine = true,
                                 colors = minimalTextFieldColors(),
                                 shape = RoundedCornerShape(10.dp),
@@ -585,8 +587,8 @@ fun ManualEntryOverlay(
                                 onValueChange = { updated ->
                                     draftItems[idx] = draft.copy(quantity = updated)
                                 },
-                                label = { Text("Qty", fontSize = 11.sp) },
-                                placeholder = { Text("1 kg", fontSize = 11.sp) },
+                                label = { Text(LedgerStrings.qtyLabel(language), fontSize = 11.sp) },
+                                placeholder = { Text(LedgerStrings.qtyPlaceholder(language), fontSize = 11.sp) },
                                 singleLine = true,
                                 colors = minimalTextFieldColors(),
                                 shape = RoundedCornerShape(10.dp),
@@ -612,7 +614,7 @@ fun ManualEntryOverlay(
                                 ) {
                                     Icon(
                                         imageVector = SimpbookIcons.Trash,
-                                        contentDescription = "Remove item",
+                                        contentDescription = LedgerStrings.removeItemContentDescription(language),
                                         tint = colors.inkTertiary,
                                         modifier = Modifier.size(16.dp)
                                     )
@@ -650,7 +652,7 @@ fun ManualEntryOverlay(
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "Add Product",
+                                    text = LedgerStrings.addProductLabel(language),
                                     style = MaterialTheme.typography.labelLarge.copy(color = colors.inkPrimary)
                                 )
                             }
@@ -658,7 +660,7 @@ fun ManualEntryOverlay(
 
                         Column(horizontalAlignment = Alignment.End) {
                             Text(
-                                text = "Calculated Total",
+                                text = LedgerStrings.calculatedTotalLabel(language),
                                 style = MaterialTheme.typography.labelSmall.copy(color = colors.inkTertiary)
                             )
                             Text(
@@ -683,7 +685,7 @@ fun ManualEntryOverlay(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Backdate to Yesterday",
+                        text = LedgerStrings.backdateYesterdayLabel(language),
                         style = MaterialTheme.typography.bodyMedium.copy(color = colors.inkPrimary)
                     )
                     Switch(
@@ -713,18 +715,23 @@ fun ManualEntryOverlay(
                             .weight(1f)
                             .height(48.dp)
                     ) {
-                        Text("Cancel", color = colors.inkPrimary)
+                        Text(
+                            text = LedgerStrings.cancelLabel(language),
+                            color = colors.inkPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                     Button(
                         onClick = {
                             if (isItemizedMode) {
                                 val nonEmpty = draftItems.filter { it.name.isNotBlank() }
                                 if (nonEmpty.isEmpty()) {
-                                    errorMessage = "Add at least one product name."
+                                    errorMessage = LedgerStrings.errorAddProductName(language)
                                     return@Button
                                 }
                                 if (itemizedTotalPaise <= 0L) {
-                                    errorMessage = "Enter prices totaling more than ₹0."
+                                    errorMessage = LedgerStrings.errorItemizedTotalPositive(language)
                                     return@Button
                                 }
                                 val encodedDesc = TransactionItemParser.serializeItemizedDescription(
@@ -735,7 +742,7 @@ fun ManualEntryOverlay(
                             } else {
                                 val paise = TransactionItemParser.parseRupeesToPaisePure(amountRupeesText)
                                 if (paise == null || paise <= 0L) {
-                                    errorMessage = "Enter a valid amount greater than ₹0."
+                                    errorMessage = LedgerStrings.errorAmountPositive(language)
                                     return@Button
                                 }
                                 onConfirmSave(selectedType, paise, categoryOrDesc, isYesterday)
@@ -751,7 +758,11 @@ fun ManualEntryOverlay(
                             .height(48.dp)
                             .testTag("manual_confirm_save_button")
                     ) {
-                        Text("Confirm & Save")
+                        Text(
+                            text = LedgerStrings.confirmAndSaveLabel(language),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }
@@ -817,8 +828,12 @@ fun AuditCorrectionOverlay(
                     .padding(20.dp)
             ) {
                 OverlayHeader(
-                    title = "Audit Trail Correction",
-                    subtitle = "Original ${originalTransaction.formattedAmount} entry stays preserved as struck-through history.",
+                    title = LedgerStrings.auditCorrectionDialogTitle(language),
+                    subtitle = LedgerStrings.auditCorrectionDialogSubtitle(
+                        formattedAmount = originalTransaction.formattedAmount,
+                        language = language
+                    ),
+                    closeContentDescription = LedgerStrings.closeContentDescription(language),
                     onClose = onDismiss
                 )
 
@@ -851,7 +866,7 @@ fun AuditCorrectionOverlay(
                         newAmountRupees = it
                         errorText = null
                     },
-                    label = "Corrected Amount (₹)",
+                    label = LedgerStrings.correctedAmountLabel(language),
                     keyboardType = KeyboardType.Decimal,
                     modifier = Modifier.testTag("correction_amount_input")
                 )
@@ -861,7 +876,7 @@ fun AuditCorrectionOverlay(
                 MinimalOutlinedField(
                     value = newDescription,
                     onValueChange = { newDescription = it },
-                    label = "Corrected Particulars",
+                    label = LedgerStrings.correctedParticularsLabel(language),
                     singleLine = false,
                     maxLines = 4
                 )
@@ -874,8 +889,8 @@ fun AuditCorrectionOverlay(
                         reason = it
                         errorText = null
                     },
-                    label = "Correction Reason *",
-                    placeholder = "e.g. Updated quantity from 2 kg to 3 kg",
+                    label = LedgerStrings.correctionReasonRequiredLabel(language),
+                    placeholder = LedgerStrings.correctionReasonPlaceholder(language),
                     modifier = Modifier.testTag("correction_reason_input")
                 )
 
@@ -900,12 +915,17 @@ fun AuditCorrectionOverlay(
                             .weight(1f)
                             .height(48.dp)
                     ) {
-                        Text("Cancel", color = colors.inkPrimary)
+                        Text(
+                            text = LedgerStrings.cancelLabel(language),
+                            color = colors.inkPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                     Button(
                         onClick = {
                             if (reason.isBlank()) {
-                                errorText = "Please enter a reason for the audit log."
+                                errorText = LedgerStrings.errorCorrectionReasonRequired(language)
                                 return@Button
                             }
                             onSubmitCorrection(
@@ -926,7 +946,11 @@ fun AuditCorrectionOverlay(
                             .height(48.dp)
                             .testTag("correction_submit_button")
                     ) {
-                        Text("Save Correction")
+                        Text(
+                            text = LedgerStrings.saveCorrectionLabel(language),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }
@@ -960,7 +984,8 @@ internal fun ModalFeedbackSection(
 internal fun OverlayHeader(
     title: String,
     subtitle: String,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    closeContentDescription: String = "Close"
 ) {
     val colors = SimpbookDesign.colors
     Row(
@@ -987,7 +1012,7 @@ internal fun OverlayHeader(
         ) {
             Icon(
                 imageVector = SimpbookIcons.Close,
-                contentDescription = "Close",
+                contentDescription = closeContentDescription,
                 tint = colors.inkSecondary,
                 modifier = Modifier.size(18.dp)
             )
@@ -1028,7 +1053,7 @@ internal fun SelectablePill(
 }
 
 @Composable
-private fun ModeSegmentButton(
+internal fun ModeSegmentButton(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,

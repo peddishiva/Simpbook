@@ -380,6 +380,7 @@ internal object PullSnapshotApplier {
 
         for (cloudTx in sortedCloudTxs) {
             val origTargetId = cloudTx.correctsTransactionId
+            var blockedByDependentPayments = false
             if (origTargetId != null) {
                 val competingLocalCorrections = localTransactions.values.filter { local ->
                     local.id != cloudTx.id &&
@@ -392,6 +393,45 @@ internal object PullSnapshotApplier {
                             "Conflicting already-synced local correction '${localCorr.id}' collides with cloud correction '${cloudTx.id}'."
                         )
                     }
+                    val dependentPaymentCount = dao.countPaymentsForTransaction(localCorr.id)
+                    if (dependentPaymentCount > 0) {
+                        // Preserve the local transaction and all of its payment history without altering
+                        // financial meaning (amount, type, or isReversedByCorrection). Quarantine via CONFLICT.
+                        val conflictedLocal = localCorr.copy(syncStatus = SyncStatus.CONFLICT.name)
+                        dao.updateTransactionSyncStatus(localCorr.id, SyncStatus.CONFLICT.name)
+                        localTransactions[conflictedLocal.id] = conflictedLocal
+
+                        val reviewAuditId = "audit_conflict_review_${cloudTx.id}_${localCorr.id}"
+                        if (!localAuditLogs.containsKey(reviewAuditId)) {
+                            val prevFormatted = FinancialCalculator.formatPaiseToInr(localCorr.amountPaise)
+                            val newFormatted = FinancialCalculator.formatPaiseToInr(cloudTx.amountPaise)
+                            val reviewAudit = AuditLogEntity(
+                                id = reviewAuditId,
+                                accountId = localCorr.accountId,
+                                transactionId = localCorr.id,
+                                actionType = "CONFLICT_REQUIRES_REVIEW",
+                                summary = "Manual review required for $origTargetId: local correction ${localCorr.id} ($prevFormatted) has $dependentPaymentCount local payment record(s) and was preserved instead of being replaced by cloud correction ${cloudTx.id} ($newFormatted).",
+                                previousAmountPaise = localCorr.amountPaise,
+                                newAmountPaise = cloudTx.amountPaise,
+                                timestampEpochMs = fetchedAtEpochMs,
+                                serverSyncSeq = cloudTx.syncSeq
+                            )
+                            dao.insertAuditLogIfAbsent(reviewAudit)
+                            localAuditLogs[reviewAudit.id] = reviewAudit
+                        }
+
+                        markMatchingQueueConflict(
+                            dao = dao,
+                            queueEntries = queueEntries,
+                            entityType = "TRANSACTION_CORRECTION",
+                            entityId = localCorr.id,
+                            message = "40904|Local correction ${localCorr.id} has $dependentPaymentCount dependent payment record(s) and requires manual review against cloud correction ${cloudTx.id}",
+                            attemptMs = fetchedAtEpochMs
+                        )
+                        blockedByDependentPayments = true
+                        continue
+                    }
+
                     val reconcileAuditId = "audit_reconcile_${cloudTx.id}_${localCorr.id}"
                     if (!localAuditLogs.containsKey(reconcileAuditId)) {
                         val prevFormatted = FinancialCalculator.formatPaiseToInr(localCorr.amountPaise)
@@ -425,6 +465,9 @@ internal object PullSnapshotApplier {
                     localTransactions.remove(localCorr.id)
                     reconciledConflictCount++
                 }
+            }
+            if (blockedByDependentPayments) {
+                continue
             }
 
             val existingById = localTransactions[cloudTx.id]

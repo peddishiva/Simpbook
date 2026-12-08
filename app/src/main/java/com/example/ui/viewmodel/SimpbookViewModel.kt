@@ -5,17 +5,25 @@ import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
 import com.example.core.data.security.MerchantSecurityController
 import com.example.core.data.sync.CloudAuthManager
+import com.example.core.platform.speech.MicrophonePermissionDenialOutcome
+import com.example.core.platform.speech.OfflineVoicePackInfo
 import com.example.core.platform.speech.SpeechController
+import com.example.core.platform.speech.SpeechErrorKind
 import com.example.core.platform.speech.SpeechListenState
+import com.example.ui.adapter.toShared
+import com.shivapeddi.simpbook.composeapp.ledger.LedgerLanguage
+import com.shivapeddi.simpbook.composeapp.ledger.LedgerStrings
 import com.shivapeddi.simpbook.core.domain.finance.FinancialCalculator
 import com.shivapeddi.simpbook.core.domain.model.AccountBalanceSummary
 import com.shivapeddi.simpbook.core.domain.model.AccountType
 import com.shivapeddi.simpbook.core.domain.model.AppLanguage
+import com.shivapeddi.simpbook.core.domain.model.AppThemeMode
 import com.shivapeddi.simpbook.core.domain.model.AuditLogEntry
 import com.shivapeddi.simpbook.core.domain.model.LedgerAccount
 import com.shivapeddi.simpbook.core.domain.model.LedgerTransaction
 import com.shivapeddi.simpbook.core.domain.model.SyncQueueEntry
 import com.shivapeddi.simpbook.core.domain.model.SyncStatus
+import com.shivapeddi.simpbook.core.domain.model.TransactionPayment
 import com.shivapeddi.simpbook.core.domain.model.TransactionType
 import com.shivapeddi.simpbook.core.domain.model.VoiceInterpretationResult
 import com.shivapeddi.simpbook.core.domain.repository.LedgerRepository
@@ -71,6 +79,20 @@ sealed interface NotebookOverlay {
         val account: LedgerAccount,
         val originalTransaction: LedgerTransaction
     ) : NotebookOverlay
+    data class EditEntry(
+        val account: LedgerAccount,
+        val transaction: LedgerTransaction
+    ) : NotebookOverlay
+    data class RecordPayment(
+        val account: LedgerAccount,
+        val udhaarTransaction: LedgerTransaction,
+        val defaultPaidAtEpochMs: Long = System.currentTimeMillis()
+    ) : NotebookOverlay
+    data class UndoPayment(
+        val account: LedgerAccount,
+        val udhaarTransaction: LedgerTransaction,
+        val payment: TransactionPayment
+    ) : NotebookOverlay
     data class AuditHistorySheet(
         val account: LedgerAccount
     ) : NotebookOverlay
@@ -119,6 +141,12 @@ data class CloudAuthFlowState(
     val isNoticeError: Boolean = false
 )
 
+enum class BannerActionType {
+    NONE,
+    OPEN_APP_SETTINGS,
+    OPEN_LEDGER_SETTINGS
+}
+
 /**
  * Feedback banner shown at the top of the notebook page for spoken/text confirmations,
  * balance inquiry replies, or clarification questions.
@@ -126,19 +154,26 @@ data class CloudAuthFlowState(
 data class AssistantBannerMessage(
     val title: String,
     val body: String,
-    val isClarificationOrError: Boolean = false
+    val isClarificationOrError: Boolean = false,
+    val actionLabel: String? = null,
+    val actionType: BannerActionType = BannerActionType.NONE
 )
 
 data class SimpbookUiState(
     val isLoading: Boolean = true,
     val shopName: String = "Sri Lakshmi Kirana & General Store",
     val language: AppLanguage = AppLanguage.ENGLISH,
+    val themeMode: AppThemeMode = AppThemeMode.LIGHT,
+    val offlineVoicePacks: Map<AppLanguage, OfflineVoicePackInfo> = emptyMap(),
     val isPinEnabled: Boolean = false,
     val isPinLocked: Boolean = false,
     val isVoiceResponseEnabled: Boolean = true,
+    val hasRequestedMicPermission: Boolean = false,
+    val commandTrayOpenRequestId: Int = 0,
     val accounts: List<LedgerAccount> = emptyList(),
     val currentPageIndex: Int = 0,
     val transactionsByAccount: Map<String, List<LedgerTransaction>> = emptyMap(),
+    val paymentsByTransaction: Map<String, List<TransactionPayment>> = emptyMap(),
     val balancesByAccount: Map<String, AccountBalanceSummary> = emptyMap(),
     val runningBalancesByAccount: Map<String, Map<String, Long>> = emptyMap(),
     val syncQueue: List<SyncQueueEntry> = emptyList(),
@@ -200,6 +235,7 @@ class SimpbookViewModel(
     private val _isSyncing = MutableStateFlow(false)
     private val _isCloudOffline = MutableStateFlow(false)
     private val _cloudAuthFlow = MutableStateFlow(CloudAuthFlowState())
+    private val _commandTrayOpenRequestId = MutableStateFlow(0)
     private var voiceInterpretationJob: Job? = null
     private var voiceInterpretationSeq: Long = 0L
     private var manualSyncJob: Job? = null
@@ -212,6 +248,7 @@ class SimpbookViewModel(
     private data class LedgerCoreSnapshot(
         val accounts: List<LedgerAccount>,
         val allTransactions: List<LedgerTransaction>,
+        val allPayments: List<TransactionPayment>,
         val syncQueue: List<SyncQueueEntry>,
         val syncMetadata: SyncMetadata
     )
@@ -220,41 +257,59 @@ class SimpbookViewModel(
         val isSyncing: Boolean,
         val isCloudOffline: Boolean,
         val ownershipState: MerchantOwnershipState,
-        val cloudAuthFlow: CloudAuthFlowState
+        val cloudAuthFlow: CloudAuthFlowState,
+        val commandTrayOpenRequestId: Int
     )
 
     private data class MerchantPrefsSnapshot(
         val language: AppLanguage,
         val shopName: String,
         val isPinEnabled: Boolean,
-        val isVoiceResponseEnabled: Boolean
+        val isVoiceResponseEnabled: Boolean,
+        val hasRequestedMicPermission: Boolean,
+        val themeMode: AppThemeMode,
+        val offlineVoicePacks: Map<AppLanguage, OfflineVoicePackInfo>
     )
 
     private val ledgerCoreFlow = combine(
         repository.observeAllAccounts(),
         repository.observeAllTransactions(),
+        repository.observeAllTransactionPayments(),
         repository.observeSyncQueue(),
         repository.observeSyncMetadata()
-    ) { accounts, transactions, syncQueue, syncMetadata ->
-        LedgerCoreSnapshot(accounts, transactions, syncQueue, syncMetadata)
+    ) { accounts, transactions, payments, syncQueue, syncMetadata ->
+        LedgerCoreSnapshot(accounts, transactions, payments, syncQueue, syncMetadata)
     }
 
     private val syncSignalsFlow = combine(
         _isSyncing,
         _isCloudOffline,
         cloudOwnershipState,
-        _cloudAuthFlow
-    ) { syncing, offline, ownership, authFlow ->
-        SyncSignalsSnapshot(syncing, offline, ownership, authFlow)
+        _cloudAuthFlow,
+        _commandTrayOpenRequestId
+    ) { syncing, offline, ownership, authFlow, commandTrayReqId ->
+        SyncSignalsSnapshot(syncing, offline, ownership, authFlow, commandTrayReqId)
     }
 
     private val merchantPrefsFlow = combine(
         securityManager.selectedLanguageFlow,
         securityManager.shopNameFlow,
         securityManager.isPinEnabledFlow,
-        securityManager.isVoiceResponseEnabledFlow
-    ) { lang, shopName, pinEnabled, voiceEnabled ->
-        MerchantPrefsSnapshot(lang, shopName, pinEnabled, voiceEnabled)
+        securityManager.isVoiceResponseEnabledFlow,
+        securityManager.hasRequestedMicPermissionFlow,
+        securityManager.themeModeFlow,
+        speechService.offlinePackStates
+    ) { values ->
+        @Suppress("UNCHECKED_CAST")
+        MerchantPrefsSnapshot(
+            language = values[0] as AppLanguage,
+            shopName = values[1] as String,
+            isPinEnabled = values[2] as Boolean,
+            isVoiceResponseEnabled = values[3] as Boolean,
+            hasRequestedMicPermission = values[4] as Boolean,
+            themeMode = values[5] as AppThemeMode,
+            offlineVoicePacks = values[6] as Map<AppLanguage, OfflineVoicePackInfo>
+        )
     }
 
     /**
@@ -304,15 +359,23 @@ class SimpbookViewModel(
         val syncSignals = values[11] as SyncSignalsSnapshot
 
         val groupedTx = core.allTransactions.groupBy { it.accountId }
+        val paymentsByAccount = core.allPayments.groupBy { it.accountId }
+        val paymentsByTransaction = core.allPayments.groupBy { it.udhaarTransactionId }
         val balancesMap = LinkedHashMap<String, AccountBalanceSummary>(core.accounts.size)
         val runningBalancesMap = LinkedHashMap<String, Map<String, Long>>(core.accounts.size)
 
         for (account in core.accounts) {
             val accountTxs = FinancialCalculator.sortChronological(groupedTx[account.id].orEmpty())
-            balancesMap[account.id] = FinancialCalculator.calculateAccountBalance(account, accountTxs)
+            val accountPayments = paymentsByAccount[account.id].orEmpty()
+            balancesMap[account.id] = FinancialCalculator.calculateAccountBalance(
+                account = account,
+                transactions = accountTxs,
+                udhaarPayments = accountPayments
+            )
             runningBalancesMap[account.id] = FinancialCalculator.calculateRunningBalances(
                 openingBalancePaise = account.openingBalancePaise,
-                chronologicalTransactions = accountTxs
+                chronologicalTransactions = accountTxs,
+                udhaarPayments = accountPayments
             )
         }
 
@@ -342,12 +405,17 @@ class SimpbookViewModel(
             isLoading = false,
             shopName = prefs.shopName,
             language = prefs.language,
+            themeMode = prefs.themeMode,
+            offlineVoicePacks = prefs.offlineVoicePacks,
             isPinEnabled = prefs.isPinEnabled,
             isPinLocked = prefs.isPinEnabled && !pinUnlocked,
             isVoiceResponseEnabled = prefs.isVoiceResponseEnabled,
+            hasRequestedMicPermission = prefs.hasRequestedMicPermission,
+            commandTrayOpenRequestId = syncSignals.commandTrayOpenRequestId,
             accounts = core.accounts,
             currentPageIndex = safeIndex,
             transactionsByAccount = groupedTx,
+            paymentsByTransaction = paymentsByTransaction,
             balancesByAccount = balancesMap,
             runningBalancesByAccount = runningBalancesMap,
             syncQueue = core.syncQueue,
@@ -370,7 +438,10 @@ class SimpbookViewModel(
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
-        initialValue = SimpbookUiState(isDebugBuild = isDebugBuild)
+        initialValue = SimpbookUiState(
+            isDebugBuild = isDebugBuild,
+            themeMode = securityManager.getCachedInitialThemeMode()
+        )
     )
 
     init {
@@ -384,11 +455,7 @@ class SimpbookViewModel(
                         interpretSpokenOrTypedCommand(state.finalText)
                     }
                     is SpeechListenState.Error -> {
-                        _assistantBanner.value = AssistantBannerMessage(
-                            title = "Voice Recognition Info",
-                            body = state.reason,
-                            isClarificationOrError = true
-                        )
+                        handleSpeechRecognitionError(state)
                     }
                     else -> {}
                 }
@@ -442,6 +509,65 @@ class SimpbookViewModel(
         }
     }
 
+    fun setThemeMode(mode: AppThemeMode) {
+        viewModelScope.launch {
+            securityManager.setThemeMode(mode)
+        }
+    }
+
+    fun downloadOfflineVoicePack(language: AppLanguage) {
+        viewModelScope.launch {
+            val activeLang = uiState.value.language.toShared()
+            val result = speechService.downloadOfflineVoicePack(language)
+            result.fold(
+                onSuccess = {
+                    _assistantBanner.value = AssistantBannerMessage(
+                        title = LedgerStrings.voicePackReadyBannerTitle(
+                            languageDisplayName = language.displayName,
+                            language = activeLang
+                        ),
+                        body = LedgerStrings.voicePackReadyBannerBody(
+                            languageNativeName = language.nativeName,
+                            language = activeLang
+                        ),
+                        isClarificationOrError = false
+                    )
+                },
+                onFailure = { err ->
+                    _assistantBanner.value = AssistantBannerMessage(
+                        title = LedgerStrings.voicePackDownloadFailedBannerTitle(activeLang),
+                        body = if (activeLang == LedgerLanguage.ENGLISH) {
+                            err.localizedMessage?.takeIf { it.isNotBlank() }
+                                ?: LedgerStrings.voicePackDownloadFailedFallbackBody(activeLang)
+                        } else {
+                            LedgerStrings.voicePackDownloadFailedFallbackBody(activeLang)
+                        },
+                        isClarificationOrError = true
+                    )
+                }
+            )
+        }
+    }
+
+    fun deleteOfflineVoicePack(language: AppLanguage) {
+        viewModelScope.launch {
+            val activeLang = uiState.value.language.toShared()
+            val result = speechService.deleteOfflineVoicePack(language)
+            result.onFailure { err ->
+                _assistantBanner.value = AssistantBannerMessage(
+                    title = LedgerStrings.voicePackRemoveFailedBannerTitle(activeLang),
+                    body = if (activeLang == LedgerLanguage.ENGLISH) {
+                        err.localizedMessage?.takeIf { it.isNotBlank() }
+                            ?: LedgerStrings.voicePackRemoveFailedFallbackBody(activeLang)
+                    } else {
+                        LedgerStrings.voicePackRemoveFailedFallbackBody(activeLang)
+                    },
+                    isClarificationOrError = true
+                )
+            }
+        }
+    }
+
     fun openOverlay(overlay: NotebookOverlay) {
         // Clear stale banners from prior actions so newly opened modals never display outdated notices.
         _assistantBanner.value = null
@@ -471,6 +597,113 @@ class SimpbookViewModel(
 
     fun stopMicrophoneListening() {
         speechService.stopListening()
+    }
+
+    /**
+     * Persists that the runtime `RECORD_AUDIO` permission request has completed at least once.
+     * Must be invoked ONLY after the Android permission callback returns so interrupted dialogs
+     * are never misclassified as previous denials.
+     */
+    fun markMicPermissionRequested() {
+        viewModelScope.launch {
+            securityManager.markMicPermissionRequested()
+        }
+    }
+
+    /**
+     * Displays clear localized microphone permission guidance for first-time denial,
+     * repeated denial, or permanent denial, attaches an Open Settings action when manual
+     * recovery is needed, and automatically opens the offline command tray so typed commands
+     * and manual entry remain immediately usable.
+     */
+    fun onMicrophonePermissionDenied(outcome: MicrophonePermissionDenialOutcome) {
+        val lang = uiState.value.language.toShared()
+        val (body, actionLabel) = when (outcome) {
+            MicrophonePermissionDenialOutcome.FIRST_TIME_DENIAL ->
+                LedgerStrings.micPermissionFirstDenialBody(lang) to null
+            MicrophonePermissionDenialOutcome.REPEATED_DENIAL ->
+                LedgerStrings.micPermissionRepeatedDenialBody(lang) to LedgerStrings.openSettingsLabel(lang)
+            MicrophonePermissionDenialOutcome.PERMANENTLY_DENIED ->
+                LedgerStrings.micPermissionPermanentDenialBody(lang) to LedgerStrings.openSettingsLabel(lang)
+        }
+        _assistantBanner.value = AssistantBannerMessage(
+            title = LedgerStrings.micPermissionTitle(lang),
+            body = body,
+            isClarificationOrError = true,
+            actionLabel = actionLabel,
+            actionType = if (actionLabel != null) BannerActionType.OPEN_APP_SETTINGS else BannerActionType.NONE
+        )
+        _commandTrayOpenRequestId.value += 1
+    }
+
+    private fun handleSpeechRecognitionError(error: SpeechListenState.Error) {
+        val lang = uiState.value.language.toShared()
+        var shouldOpenCommandTray = false
+        val banner = when (error.kind) {
+            SpeechErrorKind.OFFLINE_OR_SERVICE_UNAVAILABLE -> {
+                shouldOpenCommandTray = true
+                AssistantBannerMessage(
+                    title = LedgerStrings.speechOfflineTitle(lang),
+                    body = LedgerStrings.speechOfflineBody(lang),
+                    isClarificationOrError = true
+                )
+            }
+            SpeechErrorKind.LANGUAGE_UNAVAILABLE -> {
+                shouldOpenCommandTray = true
+                AssistantBannerMessage(
+                    title = LedgerStrings.speechLanguageUnavailableTitle(lang),
+                    body = error.reason.ifBlank { LedgerStrings.speechLanguageUnavailableBody(lang) },
+                    isClarificationOrError = true,
+                    actionLabel = LedgerStrings.downloadVoicePackBannerAction(lang),
+                    actionType = BannerActionType.OPEN_LEDGER_SETTINGS
+                )
+            }
+            SpeechErrorKind.SERVICE_UNAVAILABLE -> {
+                shouldOpenCommandTray = true
+                AssistantBannerMessage(
+                    title = LedgerStrings.speechServiceUnavailableTitle(lang),
+                    body = LedgerStrings.speechServiceUnavailableBody(lang),
+                    isClarificationOrError = true
+                )
+            }
+            SpeechErrorKind.PERMISSION_DENIED -> {
+                shouldOpenCommandTray = true
+                AssistantBannerMessage(
+                    title = LedgerStrings.micPermissionTitle(lang),
+                    body = LedgerStrings.micPermissionPermanentDenialBody(lang),
+                    isClarificationOrError = true,
+                    actionLabel = LedgerStrings.openSettingsLabel(lang),
+                    actionType = BannerActionType.OPEN_APP_SETTINGS
+                )
+            }
+            SpeechErrorKind.NO_MATCH -> AssistantBannerMessage(
+                title = LedgerStrings.speechRecognitionInfoTitle(lang),
+                body = LedgerStrings.speechNoMatchBody(lang),
+                isClarificationOrError = true
+            )
+            SpeechErrorKind.SPEECH_TIMEOUT -> AssistantBannerMessage(
+                title = LedgerStrings.speechRecognitionInfoTitle(lang),
+                body = LedgerStrings.speechTimeoutBody(lang),
+                isClarificationOrError = true
+            )
+            SpeechErrorKind.AUDIO_OR_BUSY -> AssistantBannerMessage(
+                title = LedgerStrings.speechRecognitionInfoTitle(lang),
+                body = LedgerStrings.speechBusyBody(lang),
+                isClarificationOrError = true
+            )
+            SpeechErrorKind.UNKNOWN -> {
+                shouldOpenCommandTray = true
+                AssistantBannerMessage(
+                    title = LedgerStrings.speechRecognitionInfoTitle(lang),
+                    body = LedgerStrings.speechGenericErrorBody(error.errorCode, lang),
+                    isClarificationOrError = true
+                )
+            }
+        }
+        _assistantBanner.value = banner
+        if (shouldOpenCommandTray) {
+            _commandTrayOpenRequestId.value += 1
+        }
     }
 
     /**
@@ -529,8 +762,9 @@ class SimpbookViewModel(
 
                             val summary = state.balancesByAccount[matched.id]
                                 ?: FinancialCalculator.calculateAccountBalance(
-                                    matched,
-                                    state.transactionsByAccount[matched.id].orEmpty()
+                                    account = matched,
+                                    transactions = state.transactionsByAccount[matched.id].orEmpty(),
+                                    udhaarPayments = state.paymentsByTransaction.values.flatten()
                                 )
                             val formattedNet = FinancialCalculator.formatPaiseToInr(kotlin.math.abs(summary.netBalancePaise))
                             val statusText = summary.statusLabel(state.language)
@@ -768,6 +1002,127 @@ class SimpbookViewModel(
                     _assistantBanner.value = AssistantBannerMessage(
                         title = "Correction Failed",
                         body = err.localizedMessage ?: "Could not save correction.",
+                        isClarificationOrError = true
+                    )
+                }
+            )
+        }
+    }
+
+    fun editTransaction(
+        transactionId: String,
+        newType: TransactionType,
+        newAmountPaise: Long,
+        newItemDescription: String,
+        newTransactionDateEpochMs: Long,
+        editReason: String
+    ) {
+        viewModelScope.launch {
+            val lang = uiState.value.language.toShared()
+            val result = repository.editTransaction(
+                transactionId = transactionId,
+                newAmountPaise = newAmountPaise,
+                newItemDescription = newItemDescription,
+                newTransactionDateEpochMs = newTransactionDateEpochMs,
+                editReason = editReason,
+                newType = newType
+            )
+            result.fold(
+                onSuccess = { updated ->
+                    _activeOverlay.value = NotebookOverlay.None
+                    val formatted = FinancialCalculator.formatPaiseToInr(updated.amountPaise)
+                    _assistantBanner.value = AssistantBannerMessage(
+                        title = LedgerStrings.entryUpdatedBannerTitle(lang),
+                        body = LedgerStrings.entryUpdatedBannerBody(formatted, lang),
+                        isClarificationOrError = false
+                    )
+                },
+                onFailure = { err ->
+                    _assistantBanner.value = AssistantBannerMessage(
+                        title = LedgerStrings.editSaveFailedBannerTitle(lang),
+                        body = if (lang == LedgerLanguage.ENGLISH) {
+                            err.localizedMessage?.takeIf { it.isNotBlank() }
+                                ?: LedgerStrings.editValidationFallbackBody(lang)
+                        } else {
+                            LedgerStrings.editValidationFallbackBody(lang)
+                        },
+                        isClarificationOrError = true
+                    )
+                }
+            )
+        }
+    }
+
+    fun recordUdhaarPayment(
+        udhaarTransactionId: String,
+        amountPaise: Long,
+        paidAtEpochMs: Long,
+        note: String
+    ) {
+        viewModelScope.launch {
+            val lang = uiState.value.language.toShared()
+            val result = repository.recordUdhaarPayment(
+                udhaarTransactionId = udhaarTransactionId,
+                idempotencyKey = "udhaar_pay_${UUID.randomUUID()}",
+                amountPaise = amountPaise,
+                paidAtEpochMs = paidAtEpochMs,
+                note = note
+            )
+            result.fold(
+                onSuccess = { payment ->
+                    _activeOverlay.value = NotebookOverlay.None
+                    val formatted = FinancialCalculator.formatPaiseToInr(payment.amountPaise)
+                    _assistantBanner.value = AssistantBannerMessage(
+                        title = LedgerStrings.paymentRecordedBannerTitle(lang),
+                        body = LedgerStrings.paymentRecordedBannerBody(formatted, lang),
+                        isClarificationOrError = false
+                    )
+                },
+                onFailure = { err ->
+                    _assistantBanner.value = AssistantBannerMessage(
+                        title = LedgerStrings.paymentRejectedBannerTitle(lang),
+                        body = if (lang == LedgerLanguage.ENGLISH) {
+                            err.localizedMessage?.takeIf { it.isNotBlank() }
+                                ?: LedgerStrings.paymentRejectedFallbackBody(lang)
+                        } else {
+                            LedgerStrings.paymentRejectedFallbackBody(lang)
+                        },
+                        isClarificationOrError = true
+                    )
+                }
+            )
+        }
+    }
+
+    fun undoUdhaarPayment(
+        paymentId: String,
+        undoReason: String
+    ) {
+        viewModelScope.launch {
+            val lang = uiState.value.language.toShared()
+            val result = repository.undoUdhaarPayment(
+                paymentId = paymentId,
+                undoReason = undoReason
+            )
+            result.fold(
+                onSuccess = { undone ->
+                    _activeOverlay.value = NotebookOverlay.None
+                    val formatted = FinancialCalculator.formatPaiseToInr(undone.amountPaise)
+                    _assistantBanner.value = AssistantBannerMessage(
+                        title = LedgerStrings.paymentUndoneBannerTitle(lang),
+                        body = LedgerStrings.paymentUndoneBannerBody(formatted, lang),
+                        isClarificationOrError = false
+                    )
+                },
+                onFailure = { err ->
+                    _assistantBanner.value = AssistantBannerMessage(
+                        title = LedgerStrings.paymentUndoFailedBannerTitle(lang),
+                        body = if (lang == LedgerLanguage.ENGLISH) {
+                            err.localizedMessage?.takeIf { it.isNotBlank() }
+                                ?: LedgerStrings.paymentUndoFailedFallbackBody(lang)
+                        } else {
+                            LedgerStrings.paymentUndoFailedFallbackBody(lang)
+                        },
                         isClarificationOrError = true
                     )
                 }
@@ -1559,27 +1914,32 @@ class SimpbookViewModel(
 
     fun unlockWithPin(enteredPin: String, onError: (String) -> Unit) {
         viewModelScope.launch {
+            val lang = uiState.value.language.toShared()
             when (val result = securityManager.verifyPinDetailed(enteredPin)) {
                 PinVerificationResult.Success -> {
                     _isPinUnlockedThisSession.value = true
                 }
                 PinVerificationResult.InvalidFormat -> {
-                    onError("Enter a valid 4-digit shopkeeper PIN.")
+                    onError(LedgerStrings.pinInvalidFormatError(lang))
                 }
                 is PinVerificationResult.InvalidPin -> {
-                    val remaining = result.remainingAttemptsBeforeLockout
-                    val attemptLabel = if (remaining == 1) "1 attempt" else "$remaining attempts"
-                    onError("Incorrect PIN. $attemptLabel left before temporary lockout.")
+                    onError(
+                        LedgerStrings.pinIncorrectAttemptsError(
+                            remainingAttempts = result.remainingAttemptsBeforeLockout,
+                            language = lang
+                        )
+                    )
                 }
                 is PinVerificationResult.LockedOut -> {
                     onError(
-                        "Too many incorrect attempts. Try again in ${formatLockoutDuration(result.remainingSeconds)}."
+                        LedgerStrings.pinLockedOutError(
+                            formattedDuration = formatLockoutDuration(result.remainingSeconds),
+                            language = lang
+                        )
                     )
                 }
                 PinVerificationResult.CredentialUnavailable -> {
-                    onError(
-                        "Stored PIN credential could not be verified on this device. Access remains locked."
-                    )
+                    onError(LedgerStrings.pinCredentialUnavailableError(lang))
                 }
             }
         }
@@ -1598,6 +1958,7 @@ class SimpbookViewModel(
 
     fun configureMerchantPin(newPin: String, shopName: String) {
         viewModelScope.launch {
+            val lang = uiState.value.language.toShared()
             securityManager.setShopName(shopName)
             if (newPin.isNotBlank()) {
                 val res = securityManager.configurePin(newPin)
@@ -1606,19 +1967,27 @@ class SimpbookViewModel(
                         _isPinUnlockedThisSession.value = true
                         _activeOverlay.value = NotebookOverlay.None
                         _assistantBanner.value = AssistantBannerMessage(
-                            title = "Shopkeeper PIN Enabled",
-                            body = "Your Bahi Khata is now protected with a Keystore-encrypted 4-digit PIN (PBKDF2-HMAC-SHA256).",
+                            title = LedgerStrings.pinEnabledBannerTitle(lang),
+                            body = LedgerStrings.pinEnabledBannerBody(lang),
                             isClarificationOrError = false
                         )
                     },
                     onFailure = { err ->
                         val isFormatError = err is IllegalArgumentException
                         _assistantBanner.value = AssistantBannerMessage(
-                            title = if (isFormatError) "Invalid PIN" else "Unable to Save PIN",
-                            body = if (isFormatError) {
-                                err.localizedMessage ?: "PIN must be 4 digits."
+                            title = if (isFormatError) {
+                                LedgerStrings.pinInvalidBannerTitle(lang)
                             } else {
-                                "Could not secure PIN using Android Keystore on this device."
+                                LedgerStrings.pinSaveFailedBannerTitle(lang)
+                            },
+                            body = if (isFormatError) {
+                                if (lang == LedgerLanguage.ENGLISH) {
+                                    err.localizedMessage ?: LedgerStrings.pinInvalidFormatError(lang)
+                                } else {
+                                    LedgerStrings.pinInvalidFormatError(lang)
+                                }
+                            } else {
+                                LedgerStrings.pinSaveFailedBannerBody(lang)
                             },
                             isClarificationOrError = true
                         )
@@ -1632,12 +2001,13 @@ class SimpbookViewModel(
 
     fun disableMerchantPin() {
         viewModelScope.launch {
+            val lang = uiState.value.language.toShared()
             securityManager.disablePin()
             _isPinUnlockedThisSession.value = false
             _activeOverlay.value = NotebookOverlay.None
             _assistantBanner.value = AssistantBannerMessage(
-                title = "PIN Protection Disabled",
-                body = "Shopkeeper PIN lock has been turned off.",
+                title = LedgerStrings.pinDisabledBannerTitle(lang),
+                body = LedgerStrings.pinDisabledBannerBody(lang),
                 isClarificationOrError = false
             )
         }

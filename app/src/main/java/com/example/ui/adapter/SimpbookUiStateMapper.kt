@@ -1,5 +1,6 @@
 package com.example.ui.adapter
 
+import com.example.core.platform.speech.OfflineVoicePackStatus
 import com.example.core.platform.speech.SpeechListenState
 import com.example.ui.viewmodel.CloudAuthFlowStep
 import com.example.ui.viewmodel.CloudAuthNoticeType
@@ -8,8 +9,10 @@ import com.example.ui.viewmodel.SimpbookUiState
 import com.shivapeddi.simpbook.core.domain.finance.FinancialCalculator
 import com.shivapeddi.simpbook.core.domain.model.AccountType
 import com.shivapeddi.simpbook.core.domain.model.AppLanguage
+import com.shivapeddi.simpbook.core.domain.model.AppThemeMode
 import com.shivapeddi.simpbook.core.domain.model.LedgerTransaction
 import com.shivapeddi.simpbook.core.domain.model.SyncStatus
+import com.shivapeddi.simpbook.core.domain.model.TransactionPayment
 import com.shivapeddi.simpbook.core.domain.model.TransactionType
 import com.shivapeddi.simpbook.core.domain.sync.MerchantAccountStatus
 import com.shivapeddi.simpbook.core.domain.sync.MerchantOwnershipState
@@ -26,10 +29,15 @@ import com.shivapeddi.simpbook.composeapp.ledger.LedgerCloudSyncState
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerLanguage
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerOverlayUi
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerScreenUiState
+import com.shivapeddi.simpbook.composeapp.ledger.LedgerStrings
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerSyncItemUi
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerSyncStatus
+import com.shivapeddi.simpbook.composeapp.ledger.LedgerThemeMode
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerTransactionType
+import com.shivapeddi.simpbook.composeapp.ledger.OfflineVoicePackStatusUi
+import com.shivapeddi.simpbook.composeapp.ledger.OfflineVoicePackUiState
 import com.shivapeddi.simpbook.composeapp.ledger.TransactionItemParser
+import com.shivapeddi.simpbook.composeapp.ledger.TransactionPaymentRecordUi
 import com.shivapeddi.simpbook.composeapp.ledger.TransactionRecordUi
 import com.shivapeddi.simpbook.composeapp.ledger.VoiceListeningUiState
 import com.shivapeddi.simpbook.composeapp.ledger.VoiceProposalUi
@@ -63,6 +71,7 @@ object SimpbookUiStateMapper {
                 mapTransaction(
                     tx = tx,
                     runningBalancePaise = runningMap[tx.id] ?: 0L,
+                    payments = state.paymentsByTransaction[tx.id].orEmpty(),
                     language = state.language,
                     dateFormat = dateFormat
                 )
@@ -142,9 +151,54 @@ object SimpbookUiStateMapper {
                     transaction = mapTransaction(
                         tx = overlay.originalTransaction,
                         runningBalancePaise = running,
+                        payments = state.paymentsByTransaction[overlay.originalTransaction.id].orEmpty(),
                         language = state.language,
                         dateFormat = dateFormat
                     )
+                )
+            }
+            is NotebookOverlay.EditEntry -> {
+                val running = state.runningBalancesByAccount[overlay.account.id]
+                    ?.get(overlay.transaction.id) ?: 0L
+                LedgerOverlayUi.EditEntry(
+                    accountId = overlay.account.id,
+                    transaction = mapTransaction(
+                        tx = overlay.transaction,
+                        runningBalancePaise = running,
+                        payments = state.paymentsByTransaction[overlay.transaction.id].orEmpty(),
+                        language = state.language,
+                        dateFormat = dateFormat
+                    )
+                )
+            }
+            is NotebookOverlay.RecordPayment -> {
+                val running = state.runningBalancesByAccount[overlay.account.id]
+                    ?.get(overlay.udhaarTransaction.id) ?: 0L
+                LedgerOverlayUi.RecordPayment(
+                    accountId = overlay.account.id,
+                    transaction = mapTransaction(
+                        tx = overlay.udhaarTransaction,
+                        runningBalancePaise = running,
+                        payments = state.paymentsByTransaction[overlay.udhaarTransaction.id].orEmpty(),
+                        language = state.language,
+                        dateFormat = dateFormat
+                    ),
+                    defaultPaidAtEpochMs = overlay.defaultPaidAtEpochMs
+                )
+            }
+            is NotebookOverlay.UndoPayment -> {
+                val running = state.runningBalancesByAccount[overlay.account.id]
+                    ?.get(overlay.udhaarTransaction.id) ?: 0L
+                LedgerOverlayUi.UndoPayment(
+                    accountId = overlay.account.id,
+                    transaction = mapTransaction(
+                        tx = overlay.udhaarTransaction,
+                        runningBalancePaise = running,
+                        payments = state.paymentsByTransaction[overlay.udhaarTransaction.id].orEmpty(),
+                        language = state.language,
+                        dateFormat = dateFormat
+                    ),
+                    payment = mapPayment(overlay.payment, dateFormat)
                 )
             }
             is NotebookOverlay.AuditHistorySheet -> LedgerOverlayUi.AuditHistory(
@@ -185,20 +239,22 @@ object SimpbookUiStateMapper {
                 entry.status == SyncStatus.FAILED -> lastError
                 else -> null
             }
+            val sharedSyncStatus = entry.status.toShared()
+            val isReconciled = lastError?.startsWith("RECONCILED|") == true &&
+                entry.status == SyncStatus.SYNCED
             LedgerSyncItemUi(
                 id = entry.id,
                 entityType = entry.entityType,
                 idempotencyKey = entry.idempotencyKey,
                 payloadPreview = entry.payloadJson,
-                status = entry.status.toShared(),
-                statusLabel = if (lastError?.startsWith("RECONCILED|") == true &&
-                    entry.status == SyncStatus.SYNCED
-                ) {
-                    "Reconciled"
-                } else {
-                    entry.status.label
-                },
-                statusDetail = detailText
+                status = sharedSyncStatus,
+                statusLabel = LedgerStrings.syncItemStatusLabel(
+                    status = sharedSyncStatus,
+                    isReconciled = isReconciled,
+                    language = sharedLanguage
+                ),
+                statusDetail = detailText,
+                isReconciled = isReconciled
             )
         }
 
@@ -225,11 +281,28 @@ object SimpbookUiStateMapper {
         }
 
         val mappedCloudAccount = mapCloudAccount(state, timestampFormat)
+        val mappedVoicePacks = AppLanguage.entries.mapNotNull { lang ->
+            val info = state.offlineVoicePacks[lang] ?: return@mapNotNull null
+            OfflineVoicePackUiState(
+                language = lang.toShared(),
+                approxSizeMb = info.approxSizeMb,
+                status = when (info.status) {
+                    OfflineVoicePackStatus.NOT_DOWNLOADED -> OfflineVoicePackStatusUi.NOT_DOWNLOADED
+                    OfflineVoicePackStatus.DOWNLOADING -> OfflineVoicePackStatusUi.DOWNLOADING
+                    OfflineVoicePackStatus.INSTALLED -> OfflineVoicePackStatusUi.INSTALLED
+                    OfflineVoicePackStatus.ERROR -> OfflineVoicePackStatusUi.ERROR
+                },
+                progressPercent = info.progressPercent,
+                errorMessage = info.errorMessage
+            )
+        }
 
         return LedgerScreenUiState(
             isLoading = state.isLoading,
             shopName = state.shopName,
             language = sharedLanguage,
+            themeMode = state.themeMode.toShared(),
+            offlineVoicePacks = mappedVoicePacks,
             isPinEnabled = state.isPinEnabled,
             isPinLocked = state.isPinLocked,
             isVoiceResponseEnabled = state.isVoiceResponseEnabled,
@@ -245,9 +318,11 @@ object SimpbookUiStateMapper {
                 FeedbackBannerUi(
                     title = banner.title,
                     body = banner.body,
-                    isWarningOrError = banner.isClarificationOrError
+                    isWarningOrError = banner.isClarificationOrError,
+                    actionLabel = banner.actionLabel
                 )
             },
+            commandTrayOpenRequestId = state.commandTrayOpenRequestId,
             activeOverlay = mappedOverlay,
             isDebugBuild = state.isDebugBuild,
             cloudSyncState = overallSyncState,
@@ -350,13 +425,40 @@ object SimpbookUiStateMapper {
         )
     }
 
+    private fun mapPayment(
+        payment: TransactionPayment,
+        dateFormat: SimpleDateFormat
+    ): TransactionPaymentRecordUi = TransactionPaymentRecordUi(
+        id = payment.id,
+        udhaarTransactionId = payment.udhaarTransactionId,
+        amountPaise = payment.amountPaise,
+        formattedAmount = FinancialCalculator.formatPaiseToInr(payment.amountPaise),
+        formattedPaidDate = dateFormat.format(Date(payment.paidAtEpochMs)),
+        note = payment.note,
+        isUndone = payment.isUndone,
+        formattedUndoneDate = payment.undoneAtEpochMs?.let { dateFormat.format(Date(it)) },
+        undoReason = payment.undoReason
+    )
+
     private fun mapTransaction(
         tx: LedgerTransaction,
         runningBalancePaise: Long,
+        payments: List<TransactionPayment>,
         language: AppLanguage,
         dateFormat: SimpleDateFormat
     ): TransactionRecordUi {
         val parsed = TransactionItemParser.parse(tx.itemDescription)
+        val paymentSummary = if (tx.type == TransactionType.CREDIT_GIVEN && !tx.isReversedByCorrection) {
+            FinancialCalculator.calculateUdhaarPaymentSummary(tx, payments)
+        } else {
+            null
+        }
+        val paidPaise = paymentSummary?.paidAmountPaise ?: 0L
+        val remainingPaise = paymentSummary?.remainingBalancePaise ?: tx.amountPaise
+        val mappedPayments = payments
+            .sortedByDescending { it.paidAtEpochMs }
+            .map { mapPayment(it, dateFormat) }
+
         return TransactionRecordUi(
             id = tx.id,
             accountId = tx.accountId,
@@ -377,9 +479,27 @@ object SimpbookUiStateMapper {
             isCorrectionEntry = tx.correctsTransactionId != null,
             correctionReason = tx.correctionReason,
             voiceTranscript = tx.voiceTranscript,
-            syncStatus = tx.syncStatus.toShared()
+            syncStatus = tx.syncStatus.toShared(),
+            transactionDateEpochMs = tx.transactionDateEpochMs,
+            paidAmountPaise = paidPaise,
+            formattedPaidAmount = FinancialCalculator.formatPaiseToInr(paidPaise),
+            remainingBalancePaise = remainingPaise,
+            formattedRemainingBalance = FinancialCalculator.formatPaiseToInr(remainingPaise),
+            isFullyPaid = paymentSummary?.isFullyPaid ?: false,
+            isPartiallyPaid = paymentSummary?.isPartiallyPaid ?: false,
+            payments = mappedPayments
         )
     }
+}
+
+fun AppThemeMode.toShared(): LedgerThemeMode = when (this) {
+    AppThemeMode.LIGHT -> LedgerThemeMode.LIGHT
+    AppThemeMode.DARK -> LedgerThemeMode.DARK
+}
+
+fun LedgerThemeMode.toDomain(): AppThemeMode = when (this) {
+    LedgerThemeMode.LIGHT -> AppThemeMode.LIGHT
+    LedgerThemeMode.DARK -> AppThemeMode.DARK
 }
 
 fun AppLanguage.toShared(): LedgerLanguage = when (this) {

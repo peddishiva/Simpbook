@@ -45,6 +45,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -85,6 +86,7 @@ fun VoiceEntryDock(
     currentPageIndex: Int,
     pageCount: Int,
     canAddEntry: Boolean,
+    commandTrayOpenRequestId: Int = 0,
     onMicClick: () -> Unit,
     onAddManualClick: () -> Unit,
     onSubmitVoiceCommandText: (String) -> Unit,
@@ -94,6 +96,12 @@ fun VoiceEntryDock(
     val haptics = LocalHapticFeedback.current
     var showCommandTray by remember { mutableStateOf(false) }
     var commandText by remember { mutableStateOf("") }
+
+    LaunchedEffect(commandTrayOpenRequestId) {
+        if (commandTrayOpenRequestId > 0) {
+            showCommandTray = true
+        }
+    }
 
     val isListening = voiceState is VoiceListeningUiState.Listening
     val isProcessing = voiceState is VoiceListeningUiState.Processing

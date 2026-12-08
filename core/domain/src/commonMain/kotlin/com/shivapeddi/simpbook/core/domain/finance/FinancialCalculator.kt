@@ -5,7 +5,9 @@ import com.shivapeddi.simpbook.core.domain.model.AccountType
 import com.shivapeddi.simpbook.core.domain.model.LedgerAccount
 import com.shivapeddi.simpbook.core.domain.model.LedgerTransaction
 import com.shivapeddi.simpbook.core.domain.model.SyncStatus
+import com.shivapeddi.simpbook.core.domain.model.TransactionPayment
 import com.shivapeddi.simpbook.core.domain.model.TransactionType
+import com.shivapeddi.simpbook.core.domain.model.UdhaarPaymentSummary
 import kotlin.math.abs
 
 /**
@@ -17,6 +19,8 @@ import kotlin.math.abs
  * 3. AI is strictly prohibited from calculating balances; all totals and running balances are computed here.
  * 4. Reversed transactions (superseded by an audit correction entry) remain in the ledger history for
  *    visual transparency and auditability, while the correction entry carries the updated active amount.
+ * 5. Active Udhaar payments (`transaction_payments` where `!isUndone`) are counted once alongside
+ *    standalone `PAYMENT_RECEIVED` entries so balances are never double-counted.
  */
 object FinancialCalculator {
 
@@ -145,6 +149,53 @@ object FinancialCalculator {
     }
 
     /**
+     * Computes deterministic payment progress for a single customer Udhaar (`CREDIT_GIVEN`) transaction.
+     * Undone payments remain in [UdhaarPaymentSummary.payments] for full audit history but do not
+     * reduce [UdhaarPaymentSummary.remainingBalancePaise].
+     */
+    fun calculateUdhaarPaymentSummary(
+        transaction: LedgerTransaction,
+        payments: List<TransactionPayment>
+    ): UdhaarPaymentSummary {
+        val matching = payments
+            .filter { it.udhaarTransactionId == transaction.id }
+            .sortedWith(
+                compareByDescending<TransactionPayment> { it.paidAtEpochMs }
+                    .thenByDescending { it.createdAtEpochMs }
+                    .thenByDescending { it.id }
+            )
+        if (transaction.type != TransactionType.CREDIT_GIVEN || transaction.isReversedByCorrection) {
+            return UdhaarPaymentSummary(
+                udhaarTransactionId = transaction.id,
+                originalAmountPaise = transaction.amountPaise,
+                paidAmountPaise = 0L,
+                remainingBalancePaise = transaction.amountPaise,
+                activePaymentCount = 0,
+                totalPaymentHistoryCount = matching.size,
+                payments = matching
+            )
+        }
+        var paidPaise = 0L
+        var activeCount = 0
+        for (payment in matching) {
+            if (!payment.isUndone && payment.amountPaise > 0L) {
+                paidPaise += payment.amountPaise
+                activeCount++
+            }
+        }
+        val remaining = (transaction.amountPaise - paidPaise).coerceAtLeast(0L)
+        return UdhaarPaymentSummary(
+            udhaarTransactionId = transaction.id,
+            originalAmountPaise = transaction.amountPaise,
+            paidAmountPaise = paidPaise,
+            remainingBalancePaise = remaining,
+            activePaymentCount = activeCount,
+            totalPaymentHistoryCount = matching.size,
+            payments = matching
+        )
+    }
+
+    /**
      * Deterministically orders transactions chronologically (oldest to newest) for running balance calculation.
      */
     fun sortChronological(transactions: List<LedgerTransaction>): List<LedgerTransaction> =
@@ -167,11 +218,16 @@ object FinancialCalculator {
 
     /**
      * Deterministically computes the complete [AccountBalanceSummary] for a [LedgerAccount]
-     * given its complete list of [LedgerTransaction] entries.
+     * given its complete list of [LedgerTransaction] entries and any linked [udhaarPayments].
+     *
+     * For [AccountType.CUSTOMER] accounts, active (`!isUndone`) payments linked to active
+     * [TransactionType.CREDIT_GIVEN] entries reduce the receivable once (zero double-counting).
+     * [AccountType.SUPPLIER] accounting is strictly unaffected by [udhaarPayments].
      */
     fun calculateAccountBalance(
         account: LedgerAccount,
-        transactions: List<LedgerTransaction>
+        transactions: List<LedgerTransaction>,
+        udhaarPayments: List<TransactionPayment> = emptyList()
     ): AccountBalanceSummary {
         var additionsPaise = 0L
         var reductionsPaise = 0L
@@ -179,6 +235,11 @@ object FinancialCalculator {
         var correctionCount = 0
         var unresolvedConflictCount = 0
         var unresolvedCorrectionConflictCount = 0
+        val activeCustomerUdhaarIds = if (account.accountType == AccountType.CUSTOMER && udhaarPayments.isNotEmpty()) {
+            HashSet<String>()
+        } else {
+            null
+        }
 
         for (tx in transactions) {
             if (tx.correctsTransactionId != null) {
@@ -194,8 +255,22 @@ object FinancialCalculator {
                 activeCount++
                 if (tx.type.increasesBalance) {
                     additionsPaise += tx.amountPaise
+                    if (activeCustomerUdhaarIds != null && tx.type == TransactionType.CREDIT_GIVEN) {
+                        activeCustomerUdhaarIds.add(tx.id)
+                    }
                 } else {
                     reductionsPaise += tx.amountPaise
+                }
+            }
+        }
+
+        if (activeCustomerUdhaarIds != null && activeCustomerUdhaarIds.isNotEmpty()) {
+            for (payment in udhaarPayments) {
+                if (!payment.isUndone &&
+                    payment.amountPaise > 0L &&
+                    payment.udhaarTransactionId in activeCustomerUdhaarIds
+                ) {
+                    reductionsPaise += payment.amountPaise
                 }
             }
         }
@@ -220,17 +295,40 @@ object FinancialCalculator {
      * Computes running balance after each transaction in chronological order (oldest to newest)
      * for displaying traditional ledger line-by-line running totals on the notebook page.
      *
+     * Active payments applied to a customer Udhaar reduce that Udhaar's net contribution so the
+     * running balance stays consistent with [calculateAccountBalance].
+     *
      * @return Map of `transactionId` to running balance in paise after that entry.
      */
     fun calculateRunningBalances(
         openingBalancePaise: Long,
-        chronologicalTransactions: List<LedgerTransaction>
+        chronologicalTransactions: List<LedgerTransaction>,
+        udhaarPayments: List<TransactionPayment> = emptyList()
     ): Map<String, Long> {
+        val activePaidByTxId: Map<String, Long> = if (udhaarPayments.isEmpty()) {
+            emptyMap()
+        } else {
+            val sums = HashMap<String, Long>()
+            for (payment in udhaarPayments) {
+                if (!payment.isUndone && payment.amountPaise > 0L) {
+                    sums[payment.udhaarTransactionId] =
+                        (sums[payment.udhaarTransactionId] ?: 0L) + payment.amountPaise
+                }
+            }
+            sums
+        }
+
         val result = LinkedHashMap<String, Long>(chronologicalTransactions.size)
         var running = openingBalancePaise
         for (tx in chronologicalTransactions) {
             if (!tx.isReversedByCorrection) {
                 running += signedDeltaPaise(tx)
+                if (tx.type == TransactionType.CREDIT_GIVEN) {
+                    val paidOnTx = activePaidByTxId[tx.id] ?: 0L
+                    if (paidOnTx > 0L) {
+                        running -= paidOnTx
+                    }
+                }
             }
             result[tx.id] = running
         }

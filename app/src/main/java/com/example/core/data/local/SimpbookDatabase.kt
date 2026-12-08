@@ -9,6 +9,7 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
+import androidx.room.Upsert
 import com.shivapeddi.simpbook.core.domain.sync.RemotePullResult
 import com.shivapeddi.simpbook.core.domain.sync.SyncMetadata
 import kotlinx.coroutines.flow.Flow
@@ -492,11 +493,17 @@ interface SimpbookPullPersistenceDao : PullPersistenceCoordinator {
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertTransaction(transaction: TransactionEntity)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertTransaction(transaction: TransactionEntity)
+
+    @Query("UPDATE ledger_transactions SET syncStatus = :syncStatus WHERE id = :transactionId")
+    suspend fun updateTransactionSyncStatus(transactionId: String, syncStatus: String)
 
     @Query("DELETE FROM ledger_transactions WHERE id = :transactionId")
     suspend fun deleteSupersededConflictTransaction(transactionId: String)
+
+    @Query("SELECT COUNT(*) FROM transaction_payments WHERE udhaarTransactionId = :transactionId")
+    suspend fun countPaymentsForTransaction(transactionId: String): Int
 
     @Query("SELECT * FROM audit_logs")
     suspend fun getAllAuditLogs(): List<AuditLogEntity>
@@ -539,13 +546,235 @@ interface SimpbookPullPersistenceDao : PullPersistenceCoordinator {
     ): PullApplyOutcome = PullSnapshotApplier.apply(this, snapshot)
 }
 
+/**
+ * Dedicated Room DAO for Room v4 transaction editing (`EDITED` audit trail) and customer Udhaar
+ * full/partial/undo payments (`transaction_payments`).
+ *
+ * Kept separate from [SimpbookDao] so existing DAO consumers remain untouched while guaranteeing
+ * full SQLite `@Transaction` atomicity for edits, payments, and undo reversals.
+ */
+@Dao
+interface SimpbookTransactionMutationDao {
+
+    @Query("SELECT * FROM transaction_payments ORDER BY paidAtEpochMs DESC, createdAtEpochMs DESC, id DESC")
+    fun observeAllTransactionPayments(): Flow<List<TransactionPaymentEntity>>
+
+    @Query(
+        """
+        SELECT * FROM transaction_payments
+        WHERE udhaarTransactionId = :udhaarTransactionId
+        ORDER BY paidAtEpochMs DESC, createdAtEpochMs DESC, id DESC
+        """
+    )
+    fun observePaymentsForTransaction(udhaarTransactionId: String): Flow<List<TransactionPaymentEntity>>
+
+    @Query(
+        """
+        SELECT COALESCE(SUM(amountPaise), 0)
+        FROM transaction_payments
+        WHERE udhaarTransactionId = :udhaarTransactionId AND isUndone = 0
+        """
+    )
+    suspend fun getActivePaidAmountForTransaction(udhaarTransactionId: String): Long
+
+    @Query("SELECT * FROM transaction_payments WHERE id = :paymentId LIMIT 1")
+    suspend fun getPaymentById(paymentId: String): TransactionPaymentEntity?
+
+    @Query("SELECT * FROM transaction_payments WHERE idempotencyKey = :idempotencyKey LIMIT 1")
+    suspend fun getPaymentByIdempotencyKey(idempotencyKey: String): TransactionPaymentEntity?
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertTransactionPayment(payment: TransactionPaymentEntity)
+
+    @Query(
+        """
+        UPDATE transaction_payments
+        SET isUndone = 1,
+            undoneAtEpochMs = :undoneAtEpochMs,
+            undoReason = :undoReason
+        WHERE id = :paymentId AND isUndone = 0
+        """
+    )
+    suspend fun markPaymentUndone(paymentId: String, undoneAtEpochMs: Long, undoReason: String): Int
+
+    @Query("SELECT * FROM ledger_transactions WHERE id = :transactionId LIMIT 1")
+    suspend fun getTransactionById(transactionId: String): TransactionEntity?
+
+    @Query(
+        """
+        UPDATE ledger_transactions
+        SET type = :type,
+            amountPaise = :amountPaise,
+            itemDescription = :itemDescription,
+            transactionDateEpochMs = :transactionDateEpochMs,
+            isBackdated = :isBackdated
+        WHERE id = :transactionId
+        """
+    )
+    suspend fun updateTransactionInPlace(
+        transactionId: String,
+        type: String,
+        amountPaise: Long,
+        itemDescription: String,
+        transactionDateEpochMs: Long,
+        isBackdated: Boolean
+    )
+
+    @Query(
+        """
+        SELECT * FROM sync_queue
+        WHERE entityType = 'TRANSACTION' AND entityId = :transactionId AND status = 'PENDING'
+        ORDER BY createdAtEpochMs DESC
+        LIMIT 1
+        """
+    )
+    suspend fun getPendingTransactionSyncEntry(transactionId: String): SyncQueueEntity?
+
+    @Query("UPDATE sync_queue SET payloadJson = :payloadJson WHERE id = :queueEntryId AND status = 'PENDING'")
+    suspend fun updatePendingSyncPayload(queueEntryId: String, payloadJson: String)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertAuditLogAppendOnly(auditLog: AuditLogEntity)
+
+    @Query("UPDATE ledger_accounts SET updatedAtEpochMs = :updatedAt WHERE id = :accountId")
+    suspend fun touchAccountUpdatedAt(accountId: String, updatedAt: Long)
+
+    /**
+     * Atomically updates an existing transaction in place, preserves all existing payments,
+     * appends a new `EDITED` audit log record, and refreshes an unsynced `PENDING` outbox payload
+     * if one exists.
+     */
+    @Transaction
+    suspend fun editTransactionTransactional(
+        transactionId: String,
+        newType: String,
+        newAmountPaise: Long,
+        newItemDescription: String,
+        newTransactionDateEpochMs: Long,
+        newIsBackdated: Boolean,
+        auditLog: AuditLogEntity,
+        updatedPendingPayloadJson: String?,
+        updatedAtEpochMs: Long
+    ): TransactionEntity {
+        val existing = getTransactionById(transactionId)
+            ?: throw IllegalArgumentException("Transaction not found.")
+        if (existing.isReversedByCorrection) {
+            throw IllegalStateException("Reversed historical entries cannot be edited.")
+        }
+        val activePaidPaise = getActivePaidAmountForTransaction(transactionId)
+        if (activePaidPaise > 0L) {
+            if (newType != "CREDIT_GIVEN") {
+                throw IllegalStateException("Cannot change type of an Udhaar that already has recorded payments.")
+            }
+            if (newAmountPaise < activePaidPaise) {
+                throw IllegalArgumentException(
+                    "Edited amount cannot be less than already paid amount."
+                )
+            }
+        }
+        updateTransactionInPlace(
+            transactionId = transactionId,
+            type = newType,
+            amountPaise = newAmountPaise,
+            itemDescription = newItemDescription,
+            transactionDateEpochMs = newTransactionDateEpochMs,
+            isBackdated = newIsBackdated
+        )
+        insertAuditLogAppendOnly(auditLog)
+        if (updatedPendingPayloadJson != null) {
+            val pendingQueue = getPendingTransactionSyncEntry(transactionId)
+            if (pendingQueue != null) {
+                updatePendingSyncPayload(pendingQueue.id, updatedPendingPayloadJson)
+            }
+        }
+        touchAccountUpdatedAt(existing.accountId, updatedAtEpochMs)
+        return existing.copy(
+            type = newType,
+            amountPaise = newAmountPaise,
+            itemDescription = newItemDescription,
+            transactionDateEpochMs = newTransactionDateEpochMs,
+            isBackdated = newIsBackdated
+        )
+    }
+
+    /**
+     * Atomically records a full or partial payment against an active customer Udhaar with
+     * idempotency and remaining-balance protection inside a single SQLite transaction.
+     */
+    @Transaction
+    suspend fun recordUdhaarPaymentTransactional(
+        payment: TransactionPaymentEntity,
+        auditLog: AuditLogEntity
+    ): TransactionPaymentEntity {
+        val existingByKey = getPaymentByIdempotencyKey(payment.idempotencyKey)
+        if (existingByKey != null) {
+            return existingByKey
+        }
+        val tx = getTransactionById(payment.udhaarTransactionId)
+            ?: throw IllegalArgumentException("Udhaar transaction not found.")
+        if (tx.isReversedByCorrection) {
+            throw IllegalStateException("Cannot record payment for a reversed transaction.")
+        }
+        if (tx.type != "CREDIT_GIVEN") {
+            throw IllegalArgumentException("Payments can only be applied to customer Udhaar entries.")
+        }
+        val alreadyPaid = getActivePaidAmountForTransaction(payment.udhaarTransactionId)
+        val remaining = tx.amountPaise - alreadyPaid
+        if (remaining <= 0L) {
+            throw IllegalStateException("This Udhaar entry is already fully paid.")
+        }
+        if (payment.amountPaise <= 0L || payment.amountPaise > remaining) {
+            throw IllegalArgumentException("Payment amount exceeds remaining balance.")
+        }
+        insertTransactionPayment(payment)
+        insertAuditLogAppendOnly(auditLog)
+        touchAccountUpdatedAt(payment.accountId, payment.createdAtEpochMs)
+        return payment
+    }
+
+    /**
+     * Atomically marks a previously recorded Udhaar payment as undone (`isUndone = 1`) without
+     * deleting the payment row, preserving full payment history and appending a `PAYMENT_UNDONE`
+     * audit log record.
+     */
+    @Transaction
+    suspend fun undoUdhaarPaymentTransactional(
+        paymentId: String,
+        undoneAtEpochMs: Long,
+        undoReason: String,
+        auditLog: AuditLogEntity
+    ): TransactionPaymentEntity {
+        val existing = getPaymentById(paymentId)
+            ?: throw IllegalArgumentException("Payment record not found.")
+        if (existing.isUndone) {
+            throw IllegalStateException("This payment has already been undone.")
+        }
+        val updatedRows = markPaymentUndone(
+            paymentId = paymentId,
+            undoneAtEpochMs = undoneAtEpochMs,
+            undoReason = undoReason
+        )
+        if (updatedRows == 0) {
+            throw IllegalStateException("This payment has already been undone.")
+        }
+        insertAuditLogAppendOnly(auditLog)
+        touchAccountUpdatedAt(existing.accountId, undoneAtEpochMs)
+        return existing.copy(
+            isUndone = true,
+            undoneAtEpochMs = undoneAtEpochMs,
+            undoReason = undoReason
+        )
+    }
+}
+
 @Database(
     entities = [
         AccountEntity::class,
         TransactionEntity::class,
         AuditLogEntity::class,
         SyncQueueEntity::class,
-        SyncMetadataEntity::class
+        SyncMetadataEntity::class,
+        TransactionPaymentEntity::class
     ],
     version = SimpbookDatabase.SCHEMA_VERSION,
     exportSchema = true
@@ -554,10 +783,11 @@ abstract class SimpbookDatabase : RoomDatabase() {
     abstract fun simpbookDao(): SimpbookDao
     abstract fun syncPersistenceDao(): SimpbookSyncPersistenceDao
     abstract fun pullPersistenceDao(): SimpbookPullPersistenceDao
+    abstract fun transactionMutationDao(): SimpbookTransactionMutationDao
 
     companion object {
         const val DATABASE_NAME = "simpbook_bahi_khata.db"
-        const val SCHEMA_VERSION = 3
+        const val SCHEMA_VERSION = 4
 
         @Volatile
         private var INSTANCE: SimpbookDatabase? = null

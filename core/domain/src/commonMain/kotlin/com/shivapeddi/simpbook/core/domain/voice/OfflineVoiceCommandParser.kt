@@ -39,15 +39,17 @@ object OfflineVoiceCommandParser {
     )
 
     private val PAYMENT_KEYWORDS = listOf(
-        "paid", "jama", "received", "gave cash", "payment", "returned", "settled",
-        "जमा", "दिया", "दिए", "भुगतान", "पेमेंट", "मिला",
-        "ఇచ్చాడు", "ఇచ్చారు", "జమ", "చెల్లింపు", "కట్టాడు"
+        "paid", "jama", "received", "gave cash", "payment", "returned", "settled", "pay",
+        "जमा", "दिया", "दिए", "भुगतान", "पेमेंट", "मिला", "दिये",
+        "ఇచ్చాడు", "ఇచ్చారు", "ఇచ్చాను", "జమ", "చెల్లింపు", "కట్టాడు", "కట్టారు",
+        "ichadu", "icharu", "kattadu"
     )
 
     private val CREDIT_KEYWORDS = listOf(
-        "udhaar", "udhar", "credit", "likho", "khata", "account mein", "naam", "baaki likho",
-        "उधार", "लिखो", "खाते में", "नामे",
-        "అప్పు", "ఉధార్", "ఖాతాలో", "రాయి"
+        "udhaar", "udhar", "credit", "likho", "khata", "account mein", "naam", "baaki likho", "add",
+        "उधार", "लिखो", "खाते में", "नामे", "खाता", "बाकी लिखो",
+        "అప్పు", "ఉధార్", "ఖాతాలో", "రాయి", "రాసుకో", "బాకీ",
+        "appu", "rayi", "khata lo"
     )
 
     private val YESTERDAY_KEYWORDS = listOf(
@@ -213,22 +215,31 @@ object OfflineVoiceCommandParser {
     }
 
     private fun extractAmountPaise(text: String): Long? {
-        val match = AMOUNT_REGEX.find(text) ?: return null
-        val wholeStr = match.groupValues[1].replace(",", "")
-        val decimalStr = match.groupValues.getOrNull(2).orEmpty()
-        val combined = if (decimalStr.isNotEmpty()) "$wholeStr.$decimalStr" else wholeStr
-        return FinancialCalculator.parseRupeesToPaise(combined)
+        val normalizedDigits = SpokenNumberParser.normalizeIndicDigits(text)
+        val match = AMOUNT_REGEX.find(normalizedDigits)
+        if (match != null) {
+            val wholeStr = match.groupValues[1].replace(",", "")
+            val decimalStr = match.groupValues.getOrNull(2).orEmpty()
+            val combined = if (decimalStr.isNotEmpty()) "$wholeStr.$decimalStr" else wholeStr
+            FinancialCalculator.parseRupeesToPaise(combined)?.let { return it }
+        }
+        return SpokenNumberParser.extractAmountPaise(normalizedDigits)
     }
 
     private fun extractCandidateName(text: String): String? {
         val tokens = text.split(" ")
-            .map { it.trim(',', '.', '?', '!') }
-            .filter { it.length >= 3 && !it.all { ch -> ch.isDigit() } }
+            .map { it.trim(',', '.', '?', '!', '।') }
+            .filter { it.length >= 2 && !it.all { ch -> ch.isDigit() } }
         val stopWords = setOf(
-            "paid", "rupees", "account", "mein", "udhaar", "udhar", "likho", "jama",
-            "how", "much", "does", "owe", "kharida", "from", "for", "gave", "received"
+            "paid", "rupees", "account", "mein", "udhaar", "udhar", "likho", "jama", "add",
+            "how", "much", "does", "owe", "kharida", "from", "for", "gave", "received",
+            "उधार", "लिखो", "खाते", "में", "जमा", "दिया", "रुपये", "रुपए",
+            "అప్పు", "రాయి", "ఖాతాలో", "ఇచ్చాడు", "రూపాయలు", "జమ", "appu", "rayi"
         )
-        val candidate = tokens.firstOrNull { it.lowercase() !in stopWords }
+        val candidate = tokens.firstOrNull { token ->
+            val lower = token.lowercase()
+            lower !in stopWords && lower !in SpokenNumberParser.ALL_NUMBER_AND_CURRENCY_WORDS
+        }
         return candidate?.replaceFirstChar { it.uppercase() }
     }
 

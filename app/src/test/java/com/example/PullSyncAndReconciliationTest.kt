@@ -149,7 +149,8 @@ class PullSyncAndReconciliationTest {
             clock = { nowEpochMs },
             syncPersistenceDao = db.syncPersistenceDao(),
             remotePullGateway = pullGateway,
-            pullPersistenceCoordinator = db.pullPersistenceDao()
+            pullPersistenceCoordinator = db.pullPersistenceDao(),
+            transactionMutationDao = db.transactionMutationDao()
         )
     }
 
@@ -882,6 +883,106 @@ class PullSyncAndReconciliationTest {
         assertEquals(localPendingTx.id, storedLocalTxs.single().id)
         assertEquals(SyncStatus.PENDING, storedLocalTxs.single().syncStatus)
         assertEquals(1, repo.observeAuditLogsForAccount(localAcc.id).first().size)
+    }
+
+    @Test
+    fun `16 pull conflict with dependent transaction_payments quarantines local correction without deleting or altering financial meaning`() = runBlocking {
+        val authManager = signInAndBind()
+        val pullExecutor = FakePullExecutor()
+        val repo = createRepo(authManager, pullExecutor = pullExecutor)
+
+        // Seed synced customer account + original Udhaar transaction
+        val account = repo.createAccount("Payment Conflict Customer", "9000099999", AccountType.CUSTOMER, 0L, "").getOrThrow()
+        val orig = repo.recordConfirmedTransaction(
+            accountId = account.id,
+            idempotencyKey = "idem_orig_pay_conflict",
+            type = TransactionType.CREDIT_GIVEN,
+            amountPaise = 500_00L,
+            itemDescription = "Groceries",
+            transactionDateEpochMs = nowEpochMs - 20_000L,
+            isBackdated = false,
+            voiceTranscript = null
+        ).getOrThrow()
+
+        // Mark account & original transaction as SYNCED so local correction can be recorded against it
+        db.syncPersistenceDao().updateAccountSyncOutcome(account.id, SyncStatus.SYNCED.name, 1L)
+        db.syncPersistenceDao().updateTransactionSyncOutcome(orig.id, SyncStatus.SYNCED.name, 2L)
+
+        // Create competing local PENDING correction (₹400 Udhaar) and record a ₹150 partial payment against it
+        val localCorr = repo.recordTransactionCorrection(
+            originalTransactionId = orig.id,
+            newType = TransactionType.CREDIT_GIVEN,
+            newAmountPaise = 400_00L,
+            newItemDescription = "Groceries adjusted locally",
+            correctionReason = "Local weight check"
+        ).getOrThrow()
+
+        val localPayment = repo.recordUdhaarPayment(
+            udhaarTransactionId = localCorr.id,
+            idempotencyKey = "idem_pay_on_local_corr",
+            amountPaise = 150_00L,
+            paidAtEpochMs = nowEpochMs - 5_000L,
+            note = "Cash part on local correction"
+        ).getOrThrow()
+
+        // Cloud sends a competing authoritative correction for the same orig.id PLUS an unrelated transaction
+        pullExecutor.transactions += cloudTx(
+            id = "tx_cloud_competing_corr",
+            accountId = account.id,
+            type = TransactionType.CREDIT_GIVEN,
+            amountPaise = 350_00L,
+            desc = "Groceries adjusted on cloud",
+            syncSeq = 60L,
+            upperBound = 61L,
+            correctsId = orig.id,
+            reason = "Cloud manager edit"
+        )
+        pullExecutor.transactions += cloudTx(
+            id = "tx_cloud_unrelated_ok",
+            accountId = account.id,
+            type = TransactionType.PAYMENT_RECEIVED,
+            amountPaise = 50_00L,
+            desc = "Separate cash Jama",
+            syncSeq = 61L,
+            upperBound = 61L
+        )
+
+        val summary = repo.pullCloudUpdates().getOrThrow()
+        assertTrue("Pull must complete cleanly without ON DELETE RESTRICT abort", summary.isSuccess)
+        assertEquals(0, summary.reconciledConflictCount)
+
+        // Local correction MUST still exist with its exact original financial meaning intact
+        val txs = repo.observeTransactionsForAccount(account.id).first()
+        val storedLocalCorr = txs.firstOrNull { it.id == localCorr.id }
+        assertNotNull("Conflicted local correction with payments must NOT be deleted", storedLocalCorr)
+        assertEquals(400_00L, storedLocalCorr!!.amountPaise)
+        assertEquals(TransactionType.CREDIT_GIVEN, storedLocalCorr.type)
+        assertFalse(
+            "isReversedByCorrection must NEVER be flipped to bypass FK constraint",
+            storedLocalCorr.isReversedByCorrection
+        )
+        assertEquals(SyncStatus.CONFLICT, storedLocalCorr.syncStatus)
+
+        // Competing cloud correction must NOT be double-applied while manual review is pending
+        assertTrue(txs.none { it.id == "tx_cloud_competing_corr" })
+        // Unrelated cloud transaction in the same batch MUST still apply cleanly
+        assertTrue(txs.any { it.id == "tx_cloud_unrelated_ok" && it.amountPaise == 50_00L })
+
+        // Dependent payment history MUST remain completely intact
+        val storedPayments = repo.observePaymentsForTransaction(localCorr.id).first()
+        assertEquals(1, storedPayments.size)
+        assertEquals(localPayment.id, storedPayments.single().id)
+        assertEquals(150_00L, storedPayments.single().amountPaise)
+        assertFalse(storedPayments.single().isUndone)
+
+        // Sync queue entry quarantined with 40904 CONFLICT status
+        val corrQueue = repo.observeSyncQueue().first().first { it.entityId == localCorr.id }
+        assertEquals(SyncStatus.CONFLICT, corrQueue.status)
+        assertTrue(corrQueue.lastError.orEmpty().startsWith("40904|"))
+
+        // Audit log records stable CONFLICT_REQUIRES_REVIEW identifier
+        val audits = repo.observeAuditLogsForAccount(account.id).first()
+        assertTrue(audits.any { it.actionType == "CONFLICT_REQUIRES_REVIEW" && it.transactionId == localCorr.id })
     }
 
     // ---- Test Builders & Deterministic Fakes ----

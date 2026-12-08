@@ -582,20 +582,22 @@ class SimpbookDatabaseMigrationTest {
         assertEquals(1099_00L, customerBalanceBefore.netBalancePaise)
         assertEquals(3500_00L, supplierBalanceBefore.netBalancePaise)
 
-        // 2. Run explicit MIGRATION_1_2 then MIGRATION_2_3 on real SQLite DB and validate against Room v3
+        // 2. Run explicit MIGRATION_1_2 -> MIGRATION_2_3 -> MIGRATION_3_4 on real SQLite DB and validate against Room v4
         val openDelegate = obtainRoomOpenDelegate()
-        assertEquals(3, openDelegate.version)
+        assertEquals(4, openDelegate.version)
 
         driver.open(dbFile.absolutePath).use { conn ->
             SimpbookMigrations.MIGRATION_1_2.migrate(conn)
             conn.execSQL("PRAGMA user_version = 2")
             SimpbookMigrations.MIGRATION_2_3.migrate(conn)
             conn.execSQL("PRAGMA user_version = 3")
+            SimpbookMigrations.MIGRATION_3_4.migrate(conn)
+            conn.execSQL("PRAGMA user_version = 4")
 
-            // Room's actual generated v3 schema validator MUST accept the migrated database verbatim
+            // Room's actual generated v4 schema validator MUST accept the migrated database verbatim
             val validation = openDelegate.onValidateSchema(conn)
             assertTrue(
-                "Room v3 schema validation failed after v1->v2->v3 migration: ${validation.expectedFoundMsg}",
+                "Room v4 schema validation failed after v1->v2->v3->v4 migration: ${validation.expectedFoundMsg}",
                 validation.isValid
             )
 
@@ -734,10 +736,12 @@ class SimpbookDatabaseMigrationTest {
 
             SimpbookMigrations.MIGRATION_2_3.migrate(conn)
             conn.execSQL("PRAGMA user_version = 3")
+            SimpbookMigrations.MIGRATION_3_4.migrate(conn)
+            conn.execSQL("PRAGMA user_version = 4")
 
             val validation = openDelegate.onValidateSchema(conn)
             assertTrue(
-                "Direct v2->v3 schema validation failed: ${validation.expectedFoundMsg}",
+                "Direct v2->v3->v4 schema validation failed: ${validation.expectedFoundMsg}",
                 validation.isValid
             )
 
@@ -762,18 +766,18 @@ class SimpbookDatabaseMigrationTest {
     }
 
     @Test
-    fun `fresh v3 installation creates valid schema passing Room validation and stores ledger records accurately`() {
-        val dbFile = tempFolder.newFile("simpbook_v3_fresh.db")
+    fun `fresh v4 installation creates valid schema passing Room validation and stores ledger records accurately`() {
+        val dbFile = tempFolder.newFile("simpbook_v4_fresh.db")
         val driver = BundledSQLiteDriver()
         val openDelegate = obtainRoomOpenDelegate()
 
         driver.open(dbFile.absolutePath).use { conn ->
             openDelegate.createAllTables(conn)
-            conn.execSQL("PRAGMA user_version = 3")
+            conn.execSQL("PRAGMA user_version = 4")
 
             val validation = openDelegate.onValidateSchema(conn)
             assertTrue(
-                "Fresh v3 schema failed Room validation: ${validation.expectedFoundMsg}",
+                "Fresh v4 schema failed Room validation: ${validation.expectedFoundMsg}",
                 validation.isValid
             )
 
@@ -821,8 +825,122 @@ class SimpbookDatabaseMigrationTest {
     }
 
     @Test
+    fun `existing v3 database upgrades cleanly to v4 via MIGRATION_3_4 preserving all rows and enforcing transaction_payments constraints`() {
+        val dbFile = tempFolder.newFile("simpbook_v3_to_v4_upgrade.db")
+        val driver = BundledSQLiteDriver()
+        val openDelegate = obtainRoomOpenDelegate()
+
+        val customer = AccountEntity(
+            id = "acc_v3_cust",
+            pageNumber = 1,
+            name = "Ramesh Kirana",
+            phoneNumber = "9876543210",
+            accountType = AccountType.CUSTOMER.name,
+            openingBalancePaise = 100_00L,
+            villageOrNotes = "Old Town",
+            createdAtEpochMs = 1_765_000_000_000L,
+            updatedAtEpochMs = 1_765_000_000_000L,
+            syncStatus = SyncStatus.PENDING.name,
+            idempotencyKey = "acc_create_v3_cust"
+        )
+        val udhaarTx = TransactionEntity(
+            id = "tx_v3_udhaar",
+            idempotencyKey = "idem_v3_udhaar",
+            accountId = customer.id,
+            type = TransactionType.CREDIT_GIVEN.name,
+            amountPaise = 500_00L,
+            itemDescription = "Groceries\n1. Rice — 5 kg — ₹300\n2. Oil — 1 L — ₹200",
+            transactionDateEpochMs = 1_765_000_100_000L,
+            createdAtEpochMs = 1_765_000_100_000L,
+            isBackdated = false,
+            correctsTransactionId = null,
+            correctionReason = null,
+            isReversedByCorrection = false,
+            voiceTranscript = "Ramesh five hundred udhaar",
+            syncStatus = SyncStatus.PENDING.name
+        )
+
+        driver.open(dbFile.absolutePath).use { conn ->
+            createExactV1DatabaseSchema(conn)
+            SimpbookMigrations.MIGRATION_1_2.migrate(conn)
+            SimpbookMigrations.MIGRATION_2_3.migrate(conn)
+            conn.execSQL("PRAGMA user_version = 3")
+
+            insertV3Account(conn, customer)
+            insertTransaction(conn, udhaarTx)
+
+            // Snapshot pre-migration rows
+            val accountsBefore = readAllAccounts(conn, includeV3Columns = true)
+            val txsBefore = readAllTransactions(conn)
+
+            // Execute v3 -> v4 additive migration
+            SimpbookMigrations.MIGRATION_3_4.migrate(conn)
+            conn.execSQL("PRAGMA user_version = 4")
+            conn.execSQL("PRAGMA foreign_keys = ON")
+
+            val validation = openDelegate.onValidateSchema(conn)
+            assertTrue(
+                "Room v4 schema validation failed after v3->v4 migration: ${validation.expectedFoundMsg}",
+                validation.isValid
+            )
+
+            // All v3 data preserved identically
+            assertEquals(accountsBefore, readAllAccounts(conn, includeV3Columns = true))
+            assertEquals(txsBefore, readAllTransactions(conn))
+
+            // Verify transaction_payments indices exist
+            val indices = readIndexNames(conn)
+            assertTrue("index_transaction_payments_udhaarTransactionId" in indices)
+            assertTrue("index_transaction_payments_accountId" in indices)
+            assertTrue("index_transaction_payments_idempotencyKey" in indices)
+
+            // Verify valid payment insert succeeds
+            conn.prepare(
+                "INSERT INTO transaction_payments " +
+                    "(id, udhaarTransactionId, accountId, idempotencyKey, amountPaise, paidAtEpochMs, createdAtEpochMs, note, isUndone, undoneAtEpochMs, undoReason) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            ).use { stmt ->
+                stmt.bindText(1, "pay_1")
+                stmt.bindText(2, udhaarTx.id)
+                stmt.bindText(3, customer.id)
+                stmt.bindText(4, "idem_pay_1")
+                stmt.bindLong(5, 200_00L)
+                stmt.bindLong(6, 1_765_000_200_000L)
+                stmt.bindLong(7, 1_765_000_200_000L)
+                stmt.bindText(8, "Cash partial")
+                stmt.bindLong(9, 0L)
+                stmt.bindNull(10)
+                stmt.bindNull(11)
+                stmt.step()
+            }
+
+            // Duplicate idempotencyKey must be rejected
+            var dupKeyRejected = false
+            try {
+                conn.prepare(
+                    "INSERT INTO transaction_payments " +
+                        "(id, udhaarTransactionId, accountId, idempotencyKey, amountPaise, paidAtEpochMs, createdAtEpochMs, note, isUndone, undoneAtEpochMs, undoReason) " +
+                        "VALUES ('pay_2', 'tx_v3_udhaar', 'acc_v3_cust', 'idem_pay_1', 10000, 1765000300000, 1765000300000, '', 0, NULL, NULL)"
+                ).use { it.step() }
+            } catch (_: Exception) {
+                dupKeyRejected = true
+            }
+            assertTrue("Unique index on transaction_payments.idempotencyKey must reject duplicates", dupKeyRejected)
+
+            // Foreign key ON DELETE RESTRICT must block deleting parent transaction while payment exists
+            var fkDeleteBlocked = false
+            try {
+                conn.execSQL("DELETE FROM ledger_transactions WHERE id = 'tx_v3_udhaar'")
+            } catch (_: Exception) {
+                fkDeleteBlocked = true
+            }
+            assertTrue("ON DELETE RESTRICT foreign key must protect parent transaction", fkDeleteBlocked)
+        }
+    }
+
+    @Test
     fun `schema history files exist, migrations are contiguous, and zero destructive SQL is permitted`() {
-        assertEquals(3, SimpbookDatabase.SCHEMA_VERSION)
+        assertEquals(4, SimpbookDatabase.SCHEMA_VERSION)
 
         val sortedMigrations = SimpbookMigrations.ALL_MIGRATIONS.sortedBy { it.startVersion }
         assertEquals(1, sortedMigrations.first().startVersion)
@@ -833,7 +951,8 @@ class SimpbookDatabaseMigrationTest {
 
         val forbiddenPatterns = listOf("DROP TABLE", "DELETE FROM", "TRUNCATE", "REPLACE INTO")
         val allMigrationSql = SimpbookMigrations.MIGRATION_1_2_STATEMENTS +
-            SimpbookMigrations.MIGRATION_2_3_STATEMENTS
+            SimpbookMigrations.MIGRATION_2_3_STATEMENTS +
+            SimpbookMigrations.MIGRATION_3_4_STATEMENTS
         for (sql in allMigrationSql) {
             val upper = sql.uppercase()
             for (forbidden in forbiddenPatterns) {
@@ -841,18 +960,22 @@ class SimpbookDatabaseMigrationTest {
             }
         }
 
-        // Verify exported Room schema snapshots exist on disk for v1, v2, and v3
+        // Verify exported Room schema snapshots exist on disk for v1, v2, v3, and v4
         val schemaDir = File("schemas/com.example.core.data.local.SimpbookDatabase")
         val v1Schema = File(schemaDir, "1.json")
         val v2Schema = File(schemaDir, "2.json")
         val v3Schema = File(schemaDir, "3.json")
+        val v4Schema = File(schemaDir, "4.json")
         assertTrue("Expected exported Room schema v1 at ${v1Schema.absolutePath}", v1Schema.exists())
         assertTrue("Expected exported Room schema v2 at ${v2Schema.absolutePath}", v2Schema.exists())
         assertTrue("Expected exported Room schema v3 at ${v3Schema.absolutePath}", v3Schema.exists())
+        assertTrue("Expected exported Room schema v4 at ${v4Schema.absolutePath}", v4Schema.exists())
         assertTrue(v1Schema.readText().contains("\"version\": 1"))
         assertTrue(v2Schema.readText().contains("\"version\": 2"))
         assertTrue(v3Schema.readText().contains("\"version\": 3"))
+        assertTrue(v4Schema.readText().contains("\"version\": 4"))
         assertTrue(v3Schema.readText().contains("index_ledger_accounts_idempotencyKey"))
         assertTrue(v3Schema.readText().contains("\"tableName\": \"sync_metadata\""))
+        assertTrue(v4Schema.readText().contains("\"tableName\": \"transaction_payments\""))
     }
 }

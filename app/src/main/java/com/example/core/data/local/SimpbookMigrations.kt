@@ -104,8 +104,57 @@ object SimpbookMigrations {
         }
     }
 
+    /**
+     * Schema v3 -> v4 (strictly additive, zero mutation of existing v3 tables):
+     * Adds ONLY the `transaction_payments` table with foreign keys to `ledger_transactions`
+     * and `ledger_accounts`, unique `idempotencyKey` index, and lookup indices for per-Udhaar
+     * and per-account payment queries.
+     *
+     * Financial Safety Guarantee:
+     * Zero DROP, DELETE, TRUNCATE, ALTER, or REPLACE statements; all existing v3 accounts,
+     * transactions, audit logs, sync queue entries, and sync metadata remain completely untouched.
+     */
+    internal val MIGRATION_3_4_STATEMENTS: List<String> = listOf(
+        "CREATE TABLE IF NOT EXISTS `transaction_payments` (" +
+            "`id` TEXT NOT NULL, " +
+            "`udhaarTransactionId` TEXT NOT NULL, " +
+            "`accountId` TEXT NOT NULL, " +
+            "`idempotencyKey` TEXT NOT NULL, " +
+            "`amountPaise` INTEGER NOT NULL, " +
+            "`paidAtEpochMs` INTEGER NOT NULL, " +
+            "`createdAtEpochMs` INTEGER NOT NULL, " +
+            "`note` TEXT NOT NULL, " +
+            "`isUndone` INTEGER NOT NULL DEFAULT 0, " +
+            "`undoneAtEpochMs` INTEGER, " +
+            "`undoReason` TEXT, " +
+            "PRIMARY KEY(`id`), " +
+            "FOREIGN KEY(`udhaarTransactionId`) REFERENCES `ledger_transactions`(`id`) ON UPDATE NO ACTION ON DELETE RESTRICT, " +
+            "FOREIGN KEY(`accountId`) REFERENCES `ledger_accounts`(`id`) ON UPDATE NO ACTION ON DELETE RESTRICT)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS `index_transaction_payments_idempotencyKey` " +
+            "ON `transaction_payments` (`idempotencyKey`)",
+        "CREATE INDEX IF NOT EXISTS `index_transaction_payments_udhaarTransactionId` " +
+            "ON `transaction_payments` (`udhaarTransactionId`)",
+        "CREATE INDEX IF NOT EXISTS `index_transaction_payments_accountId` " +
+            "ON `transaction_payments` (`accountId`)"
+    )
+
+    val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            for (sql in MIGRATION_3_4_STATEMENTS) {
+                db.execSQL(sql)
+            }
+        }
+
+        override fun migrate(connection: SQLiteConnection) {
+            for (sql in MIGRATION_3_4_STATEMENTS) {
+                connection.execSQL(sql)
+            }
+        }
+    }
+
     val ALL_MIGRATIONS: Array<Migration> = arrayOf(
         MIGRATION_1_2,
-        MIGRATION_2_3
+        MIGRATION_2_3,
+        MIGRATION_3_4
     )
 }

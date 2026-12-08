@@ -72,6 +72,7 @@ class GeminiVoiceInterpreter(
             false
         }
     },
+    private val isOffline: () -> Boolean = { false },
     private val remoteJsonFetcher: (suspend (String) -> String)? = null
 ) : VoiceIntentInterpreter {
 
@@ -198,6 +199,17 @@ class GeminiVoiceInterpreter(
         language: AppLanguage,
         nowEpochMs: Long
     ): VoiceInterpretationResult = withContext(ioDispatcher) {
+        if (isOffline()) {
+            Log.i(TAG, "Device is offline; routing directly to OfflineVoiceCommandParser")
+            return@withContext OfflineVoiceCommandParser.parseCommand(
+                rawTranscript = transcript,
+                existingAccounts = existingAccounts,
+                currentAccount = currentAccount,
+                language = language,
+                nowEpochMs = nowEpochMs
+            )
+        }
+
         if (!isFirebaseConfigured()) {
             Log.i(TAG, "FirebaseApp is not configured; using offline rule parser")
             return@withContext OfflineVoiceCommandParser.parseCommand(

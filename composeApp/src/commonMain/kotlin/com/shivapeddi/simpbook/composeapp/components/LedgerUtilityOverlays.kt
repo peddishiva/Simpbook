@@ -59,10 +59,14 @@ import com.shivapeddi.simpbook.composeapp.ledger.LedgerAccountPageUi
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerAccountType
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerAuditLogUi
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerCloudSyncState
+import androidx.compose.material3.LinearProgressIndicator
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerLanguage
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerStrings
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerSyncItemUi
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerSyncStatus
+import com.shivapeddi.simpbook.composeapp.ledger.LedgerThemeMode
+import com.shivapeddi.simpbook.composeapp.ledger.OfflineVoicePackStatusUi
+import com.shivapeddi.simpbook.composeapp.ledger.OfflineVoicePackUiState
 
 /**
  * 1. Account Directory (Ledger Index) Modal — jump directly to any Customer or Supplier page.
@@ -458,6 +462,7 @@ fun AuditHistoryOverlay(
     accountName: String,
     pageNumber: Int,
     auditLogs: List<LedgerAuditLogUi>,
+    language: LedgerLanguage = LedgerLanguage.ENGLISH,
     onDismiss: () -> Unit
 ) {
     val colors = SimpbookDesign.colors
@@ -477,11 +482,13 @@ fun AuditHistoryOverlay(
                 .fillMaxWidth(0.93f)
                 .padding(vertical = 16.dp)
                 .heightIn(max = 560.dp)
+                .testTag("audit_history_dialog")
         ) {
             Column(modifier = Modifier.padding(20.dp)) {
                 OverlayHeader(
-                    title = "Audit History",
-                    subtitle = "$accountName · Page #${pageNumber.toString().padStart(2, '0')}",
+                    title = LedgerStrings.auditHistoryTitle(language),
+                    subtitle = LedgerStrings.auditHistorySubtitle(accountName, pageNumber, language),
+                    closeContentDescription = LedgerStrings.closeContentDescription(language),
                     onClose = onDismiss
                 )
 
@@ -490,7 +497,7 @@ fun AuditHistoryOverlay(
 
                 if (auditLogs.isEmpty()) {
                     Text(
-                        text = "No audit records logged yet for this account.",
+                        text = LedgerStrings.auditHistoryEmptyMessage(language),
                         style = MaterialTheme.typography.bodyMedium.copy(color = colors.inkSecondary),
                         modifier = Modifier.padding(vertical = 28.dp)
                     )
@@ -501,7 +508,11 @@ fun AuditHistoryOverlay(
                             .fillMaxWidth()
                     ) {
                         items(auditLogs, key = { it.id }) { log ->
-                            val badgeColor = if (log.actionType == "CORRECTED") colors.warningInk else colors.paymentInk
+                            val badgeColor = when (log.actionType.uppercase()) {
+                                "CORRECTED", "EDITED" -> colors.warningInk
+                                "PAYMENT_UNDONE" -> colors.creditInk
+                                else -> colors.paymentInk
+                            }
                             Column(modifier = Modifier.padding(vertical = 10.dp)) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -509,7 +520,7 @@ fun AuditHistoryOverlay(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = log.actionType,
+                                        text = LedgerStrings.auditActionTypeLabel(log.actionType, language),
                                         style = MaterialTheme.typography.labelSmall.copy(
                                             color = badgeColor,
                                             fontWeight = FontWeight.SemiBold
@@ -546,6 +557,7 @@ fun SyncQueueOverlay(
     syncQueue: List<LedgerSyncItemUi>,
     cloudSyncState: LedgerCloudSyncState = LedgerCloudSyncState.PENDING,
     isSyncing: Boolean = false,
+    language: LedgerLanguage = LedgerLanguage.ENGLISH,
     feedbackBanner: FeedbackBannerUi? = null,
     onDismissFeedback: () -> Unit = {},
     onSyncNowClick: () -> Unit,
@@ -556,12 +568,13 @@ fun SyncQueueOverlay(
     val conflictCount = syncQueue.count { it.status == LedgerSyncStatus.CONFLICT }
     val failedCount = syncQueue.count { it.status == LedgerSyncStatus.FAILED }
     val syncedCount = syncQueue.count { it.status == LedgerSyncStatus.SYNCED }
-    val subtitleText = buildList {
-        add("$pendingOnlyCount pending")
-        if (conflictCount > 0) add("$conflictCount conflict")
-        if (failedCount > 0) add("$failedCount retry")
-        add("$syncedCount synced")
-    }.joinToString(" · ")
+    val subtitleText = LedgerStrings.syncQueueSummary(
+        pendingCount = pendingOnlyCount,
+        conflictCount = conflictCount,
+        failedCount = failedCount,
+        syncedCount = syncedCount,
+        language = language
+    )
 
     val overallBg = when (cloudSyncState) {
         LedgerCloudSyncState.SYNCED -> colors.paymentSoftBg
@@ -606,8 +619,9 @@ fun SyncQueueOverlay(
         ) {
             Column(modifier = Modifier.padding(20.dp)) {
                 OverlayHeader(
-                    title = "Offline Sync Queue",
+                    title = LedgerStrings.syncQueueTitle(language),
                     subtitle = subtitleText,
+                    closeContentDescription = LedgerStrings.closeContentDescription(language),
                     onClose = onDismiss
                 )
 
@@ -619,7 +633,7 @@ fun SyncQueueOverlay(
                     modifier = Modifier.testTag("sync_overall_status_chip")
                 ) {
                     Text(
-                        text = cloudSyncState.label,
+                        text = LedgerStrings.cloudSyncStateLabel(cloudSyncState, language),
                         style = MaterialTheme.typography.labelSmall.copy(
                             color = overallInk,
                             fontWeight = FontWeight.SemiBold
@@ -644,7 +658,7 @@ fun SyncQueueOverlay(
                     if (syncQueue.isEmpty()) {
                         item {
                             Text(
-                                text = "No pending or synced records yet.",
+                                text = LedgerStrings.syncQueueEmptyMessage(language),
                                 style = MaterialTheme.typography.bodyMedium.copy(color = colors.inkSecondary),
                                 modifier = Modifier.padding(vertical = 20.dp)
                             )
@@ -669,6 +683,14 @@ fun SyncQueueOverlay(
                             LedgerSyncStatus.CONFLICT,
                             LedgerSyncStatus.PENDING -> colors.warningInk
                         }
+                        val effectiveReconciled = item.isReconciled ||
+                            (item.status == LedgerSyncStatus.SYNCED &&
+                                item.statusLabel.equals("Reconciled", ignoreCase = true))
+                        val badgeLabel = LedgerStrings.syncItemStatusLabel(
+                            status = item.status,
+                            isReconciled = effectiveReconciled,
+                            language = language
+                        )
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -705,7 +727,7 @@ fun SyncQueueOverlay(
                                 border = BorderStroke(0.75.dp, badgeBorder)
                             ) {
                                 Text(
-                                    text = item.statusLabel,
+                                    text = badgeLabel,
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         color = badgeInk,
                                         fontWeight = FontWeight.SemiBold
@@ -733,7 +755,15 @@ fun SyncQueueOverlay(
                         .height(48.dp)
                         .testTag("process_sync_queue_button")
                 ) {
-                    Text(if (isSyncing) "Syncing…" else "Process Sync Queue")
+                    Text(
+                        text = if (isSyncing) {
+                            LedgerStrings.syncingButtonLabel(language)
+                        } else {
+                            LedgerStrings.processSyncQueueButtonLabel(language)
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }
@@ -749,6 +779,8 @@ fun MerchantSettingsOverlay(
     isPinEnabled: Boolean,
     isVoiceResponseEnabled: Boolean,
     language: LedgerLanguage = LedgerLanguage.ENGLISH,
+    themeMode: LedgerThemeMode = LedgerThemeMode.LIGHT,
+    offlineVoicePacks: List<OfflineVoicePackUiState> = emptyList(),
     cloudAccount: CloudAccountUiState = CloudAccountUiState(),
     canLoadDevDemoData: Boolean = false,
     feedbackBanner: FeedbackBannerUi? = null,
@@ -758,6 +790,9 @@ fun MerchantSettingsOverlay(
     onDisablePin: () -> Unit,
     onLockNow: () -> Unit,
     onToggleVoiceResponse: (Boolean) -> Unit,
+    onSelectThemeMode: (LedgerThemeMode) -> Unit = {},
+    onDownloadOfflineVoicePack: (LedgerLanguage) -> Unit = {},
+    onDeleteOfflineVoicePack: (LedgerLanguage) -> Unit = {},
     onOpenCloudAuth: () -> Unit = {},
     onRetryCloudVerification: () -> Unit = {},
     onSignOutCloud: () -> Unit = {},
@@ -789,8 +824,9 @@ fun MerchantSettingsOverlay(
                     .padding(20.dp)
             ) {
                 OverlayHeader(
-                    title = "Shop & Security",
-                    subtitle = "Configure ledger title, voice speech feedback, and shopkeeper PIN.",
+                    title = LedgerStrings.shopAndSecurityTitle(language),
+                    subtitle = LedgerStrings.shopAndSecuritySubtitle(language),
+                    closeContentDescription = LedgerStrings.closeContentDescription(language),
                     onClose = onDismiss
                 )
 
@@ -804,7 +840,7 @@ fun MerchantSettingsOverlay(
                 MinimalOutlinedField(
                     value = editedShopName,
                     onValueChange = { editedShopName = it },
-                    label = "Shop Name"
+                    label = LedgerStrings.shopNameLabel(language)
                 )
 
                 Spacer(modifier = Modifier.height(12.dp))
@@ -816,11 +852,11 @@ fun MerchantSettingsOverlay(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Spoken Confirmations",
+                            text = LedgerStrings.spokenConfirmationsTitle(language),
                             style = MaterialTheme.typography.titleMedium.copy(color = colors.inkPrimary)
                         )
                         Text(
-                            text = "Read ledger confirmations aloud in selected language",
+                            text = LedgerStrings.spokenConfirmationsSubtitle(language),
                             style = MaterialTheme.typography.labelMedium.copy(color = colors.inkTertiary)
                         )
                     }
@@ -830,13 +866,78 @@ fun MerchantSettingsOverlay(
                     )
                 }
 
+                Spacer(modifier = Modifier.height(14.dp))
+                HorizontalDivider(thickness = 0.75.dp, color = colors.ruleHairline)
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // Feature 4: Light / Dark Appearance Selection
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = LedgerStrings.appearanceTitle(language),
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            color = colors.inkPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    )
+                    Text(
+                        text = LedgerStrings.appearanceSubtitle(language),
+                        style = MaterialTheme.typography.labelMedium.copy(color = colors.inkTertiary)
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Surface(
+                        color = colors.searchFieldSurface,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(modifier = Modifier.padding(3.dp)) {
+                            ModeSegmentButton(
+                                label = LedgerStrings.lightThemeLabel(language),
+                                selected = themeMode == LedgerThemeMode.LIGHT,
+                                onClick = { onSelectThemeMode(LedgerThemeMode.LIGHT) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("theme_mode_light")
+                            )
+                            ModeSegmentButton(
+                                label = LedgerStrings.darkThemeLabel(language),
+                                selected = themeMode == LedgerThemeMode.DARK,
+                                onClick = { onSelectThemeMode(LedgerThemeMode.DARK) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("theme_mode_dark")
+                            )
+                        }
+                    }
+                }
+
+                // Feature 1: Offline Voice Packs (EN / HI / TE)
+                if (offlineVoicePacks.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(14.dp))
+                    HorizontalDivider(thickness = 0.75.dp, color = colors.ruleHairline)
+                    Spacer(modifier = Modifier.height(12.dp))
+                    OfflineVoicePacksSection(
+                        packs = offlineVoicePacks,
+                        language = language,
+                        onDownload = onDownloadOfflineVoicePack,
+                        onDelete = onDeleteOfflineVoicePack
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+                HorizontalDivider(thickness = 0.75.dp, color = colors.ruleHairline)
                 Spacer(modifier = Modifier.height(12.dp))
 
                 OutlinedTextField(
                     value = newPin,
                     onValueChange = { if (it.length <= 4 && it.all { ch -> ch.isDigit() }) newPin = it },
                     label = {
-                        Text(if (isPinEnabled) "Change 4-Digit PIN" else "Set 4-Digit Shopkeeper PIN")
+                        Text(
+                            if (isPinEnabled) {
+                                LedgerStrings.changePinLabel(language)
+                            } else {
+                                LedgerStrings.setPinLabel(language)
+                            }
+                        )
                     },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                     visualTransformation = PasswordVisualTransformation(),
@@ -862,7 +963,12 @@ fun MerchantSettingsOverlay(
                                 .weight(1f)
                                 .height(48.dp)
                         ) {
-                            Text("Remove", color = colors.creditInk)
+                            Text(
+                                text = LedgerStrings.removePinButtonLabel(language),
+                                color = colors.creditInk,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                         OutlinedButton(
                             onClick = {
@@ -874,7 +980,12 @@ fun MerchantSettingsOverlay(
                                 .weight(1f)
                                 .height(48.dp)
                         ) {
-                            Text("Lock", color = colors.inkPrimary)
+                            Text(
+                                text = LedgerStrings.lockNowButtonLabel(language),
+                                color = colors.inkPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                     Button(
@@ -889,7 +1000,11 @@ fun MerchantSettingsOverlay(
                             .height(48.dp)
                             .testTag("save_pin_settings_button")
                     ) {
-                        Text("Save")
+                        Text(
+                            text = LedgerStrings.saveSettingsButtonLabel(language),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
 
@@ -919,8 +1034,10 @@ fun MerchantSettingsOverlay(
                             .testTag("load_dev_demo_data_button")
                     ) {
                         Text(
-                            text = "Load Sample Ledger (Dev Only)",
-                            color = colors.inkSecondary
+                            text = LedgerStrings.loadDevDemoDataLabel(language),
+                            color = colors.inkSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -935,6 +1052,7 @@ fun MerchantSettingsOverlay(
 @Composable
 fun MerchantPinLockScreen(
     shopName: String,
+    language: LedgerLanguage = LedgerLanguage.ENGLISH,
     onUnlockAttempt: (String, (String) -> Unit) -> Unit
 ) {
     val colors = SimpbookDesign.colors
@@ -971,7 +1089,7 @@ fun MerchantPinLockScreen(
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = SimpbookIcons.Lock,
-                            contentDescription = "Ledger locked",
+                            contentDescription = LedgerStrings.pinLockPrompt(language),
                             tint = colors.inkPrimary,
                             modifier = Modifier.size(26.dp)
                         )
@@ -987,7 +1105,7 @@ fun MerchantPinLockScreen(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "Enter your 4-digit shopkeeper PIN to unlock your ledger.",
+                    text = LedgerStrings.pinLockPrompt(language),
                     style = MaterialTheme.typography.bodyMedium.copy(color = colors.inkSecondary),
                     textAlign = TextAlign.Center
                 )
@@ -1002,7 +1120,7 @@ fun MerchantPinLockScreen(
                             errorMessage = null
                         }
                     },
-                    label = { Text("4-Digit PIN") },
+                    label = { Text(LedgerStrings.fourDigitPinLabel(language)) },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
@@ -1037,7 +1155,11 @@ fun MerchantPinLockScreen(
                         .height(48.dp)
                         .testTag("unlock_pin_submit_button")
                 ) {
-                    Text("Unlock Ledger")
+                    Text(
+                        text = LedgerStrings.unlockLedgerButtonLabel(language),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }

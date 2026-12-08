@@ -41,6 +41,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -72,10 +73,14 @@ import com.shivapeddi.simpbook.composeapp.components.AuditHistoryOverlay
 import com.shivapeddi.simpbook.composeapp.components.CloudAuthOverlay
 import com.shivapeddi.simpbook.composeapp.components.CreateAccountOverlay
 import com.shivapeddi.simpbook.composeapp.components.CustomerLedgerPage
+import com.shivapeddi.simpbook.composeapp.components.EditTransactionOverlay
 import com.shivapeddi.simpbook.composeapp.components.ManualEntryOverlay
 import com.shivapeddi.simpbook.composeapp.components.MerchantPinLockScreen
 import com.shivapeddi.simpbook.composeapp.components.MerchantSettingsOverlay
+import com.shivapeddi.simpbook.composeapp.components.LedgerLocalCalendarOps
+import com.shivapeddi.simpbook.composeapp.components.RecordUdhaarPaymentOverlay
 import com.shivapeddi.simpbook.composeapp.components.SyncQueueOverlay
+import com.shivapeddi.simpbook.composeapp.components.UndoPaymentConfirmOverlay
 import com.shivapeddi.simpbook.composeapp.components.VoiceConfirmationOverlay
 import com.shivapeddi.simpbook.composeapp.components.VoiceEntryDock
 import com.shivapeddi.simpbook.composeapp.design.SimpbookDesign
@@ -107,7 +112,8 @@ import kotlin.math.abs
 fun SimpbookLedgerRoot(
     uiState: LedgerScreenUiState,
     callbacks: LedgerCallbacks,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    calendarOps: LedgerLocalCalendarOps = LedgerLocalCalendarOps()
 ) {
     val colors = SimpbookDesign.colors
     val haptics = LocalHapticFeedback.current
@@ -115,6 +121,7 @@ fun SimpbookLedgerRoot(
     if (uiState.isPinLocked) {
         MerchantPinLockScreen(
             shopName = uiState.shopName,
+            language = uiState.language,
             onUnlockAttempt = callbacks.onUnlockWithPin
         )
         return
@@ -208,6 +215,7 @@ fun SimpbookLedgerRoot(
                 currentPageIndex = pagerState.currentPage,
                 pageCount = uiState.pages.size,
                 canAddEntry = activePage != null,
+                commandTrayOpenRequestId = uiState.commandTrayOpenRequestId,
                 onMicClick = callbacks.onMicTap,
                 onAddManualClick = {
                     activePage?.let { page ->
@@ -248,6 +256,7 @@ fun SimpbookLedgerRoot(
                         MinimalFeedbackBanner(
                             banner = banner,
                             onDismiss = callbacks.onDismissBanner,
+                            onAction = callbacks.onBannerAction,
                             modifier = Modifier
                                 .padding(
                                     horizontal = horizontalPagePadding,
@@ -309,11 +318,28 @@ fun SimpbookLedgerRoot(
                                             )
                                         )
                                     },
-                                    onCorrectTransaction = { tx ->
+                                    onEditTransaction = { tx ->
                                         callbacks.onOpenOverlay(
-                                            LedgerOverlayUi.CorrectEntry(
+                                            LedgerOverlayUi.EditEntry(
                                                 accountId = page.id,
                                                 transaction = tx
+                                            )
+                                        )
+                                    },
+                                    onMarkPaidTransaction = { tx ->
+                                        callbacks.onOpenOverlay(
+                                            LedgerOverlayUi.RecordPayment(
+                                                accountId = page.id,
+                                                transaction = tx
+                                            )
+                                        )
+                                    },
+                                    onUndoPayment = { tx, payment ->
+                                        callbacks.onOpenOverlay(
+                                            LedgerOverlayUi.UndoPayment(
+                                                accountId = page.id,
+                                                transaction = tx,
+                                                payment = payment
                                             )
                                         )
                                     },
@@ -417,11 +443,61 @@ fun SimpbookLedgerRoot(
             }
         }
 
+        is LedgerOverlayUi.EditEntry -> {
+            val targetAccount = uiState.pages.firstOrNull { it.id == overlay.accountId }
+            if (targetAccount != null) {
+                EditTransactionOverlay(
+                    account = targetAccount,
+                    originalTransaction = overlay.transaction,
+                    language = uiState.language,
+                    feedbackBanner = uiState.feedbackBanner,
+                    onDismissFeedback = callbacks.onDismissBanner,
+                    onConfirmEdit = callbacks.onEditTransaction,
+                    onDismiss = callbacks.onCloseOverlay,
+                    calendarOps = calendarOps
+                )
+            }
+        }
+
+        is LedgerOverlayUi.RecordPayment -> {
+            val targetAccount = uiState.pages.firstOrNull { it.id == overlay.accountId }
+            if (targetAccount != null) {
+                RecordUdhaarPaymentOverlay(
+                    account = targetAccount,
+                    udhaarTransaction = overlay.transaction,
+                    defaultPaidAtEpochMs = overlay.defaultPaidAtEpochMs,
+                    language = uiState.language,
+                    feedbackBanner = uiState.feedbackBanner,
+                    onDismissFeedback = callbacks.onDismissBanner,
+                    onConfirmPayment = callbacks.onRecordUdhaarPayment,
+                    onDismiss = callbacks.onCloseOverlay,
+                    calendarOps = calendarOps
+                )
+            }
+        }
+
+        is LedgerOverlayUi.UndoPayment -> {
+            val targetAccount = uiState.pages.firstOrNull { it.id == overlay.accountId }
+            if (targetAccount != null) {
+                UndoPaymentConfirmOverlay(
+                    account = targetAccount,
+                    udhaarTransaction = overlay.transaction,
+                    payment = overlay.payment,
+                    language = uiState.language,
+                    feedbackBanner = uiState.feedbackBanner,
+                    onDismissFeedback = callbacks.onDismissBanner,
+                    onConfirmUndo = callbacks.onUndoUdhaarPayment,
+                    onDismiss = callbacks.onCloseOverlay
+                )
+            }
+        }
+
         is LedgerOverlayUi.AuditHistory -> {
             AuditHistoryOverlay(
                 accountName = overlay.accountName,
                 pageNumber = overlay.pageNumber,
                 auditLogs = uiState.activeAuditLogs,
+                language = uiState.language,
                 onDismiss = callbacks.onCloseOverlay
             )
         }
@@ -431,6 +507,7 @@ fun SimpbookLedgerRoot(
                 syncQueue = uiState.syncQueue,
                 cloudSyncState = uiState.cloudSyncState,
                 isSyncing = uiState.isSyncing,
+                language = uiState.language,
                 feedbackBanner = uiState.feedbackBanner,
                 onDismissFeedback = callbacks.onDismissBanner,
                 onSyncNowClick = callbacks.onTriggerSyncNow,
@@ -444,6 +521,8 @@ fun SimpbookLedgerRoot(
                 isPinEnabled = uiState.isPinEnabled,
                 isVoiceResponseEnabled = uiState.isVoiceResponseEnabled,
                 language = uiState.language,
+                themeMode = uiState.themeMode,
+                offlineVoicePacks = uiState.offlineVoicePacks,
                 cloudAccount = uiState.cloudAccount,
                 canLoadDevDemoData = uiState.isDebugBuild && uiState.pages.isEmpty(),
                 feedbackBanner = uiState.feedbackBanner,
@@ -453,6 +532,9 @@ fun SimpbookLedgerRoot(
                 onDisablePin = callbacks.onDisablePin,
                 onLockNow = callbacks.onLockNow,
                 onToggleVoiceResponse = callbacks.onToggleVoiceResponse,
+                onSelectThemeMode = callbacks.onSelectThemeMode,
+                onDownloadOfflineVoicePack = callbacks.onDownloadOfflineVoicePack,
+                onDeleteOfflineVoicePack = callbacks.onDeleteOfflineVoicePack,
                 onOpenCloudAuth = callbacks.onOpenCloudAuth,
                 onRetryCloudVerification = callbacks.onRetryCloudVerification,
                 onSignOutCloud = callbacks.onSignOutCloud,
@@ -674,6 +756,7 @@ private fun MinimalLedgerTopBar(
 internal fun MinimalFeedbackBanner(
     banner: FeedbackBannerUi,
     onDismiss: () -> Unit,
+    onAction: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = SimpbookDesign.colors
@@ -687,38 +770,64 @@ internal fun MinimalFeedbackBanner(
         border = BorderStroke(1.dp, border),
         modifier = modifier.fillMaxWidth()
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 14.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(start = 14.dp, end = 4.dp, top = 10.dp, bottom = 10.dp)
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = banner.title,
-                    style = MaterialTheme.typography.labelLarge.copy(
-                        color = accent,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = banner.body,
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        color = colors.inkPrimary
-                    )
-                )
-            }
-            IconButton(
-                onClick = onDismiss,
-                modifier = Modifier.size(40.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = SimpbookIcons.Close,
-                    contentDescription = "Dismiss notification",
-                    tint = colors.inkSecondary,
-                    modifier = Modifier.size(16.dp)
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = banner.title,
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            color = accent,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = banner.body,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            color = colors.inkPrimary
+                        )
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Icon(
+                        imageVector = SimpbookIcons.Close,
+                        contentDescription = "Dismiss notification",
+                        tint = colors.inkSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+            if (!banner.actionLabel.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onAction,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, border),
+                    modifier = Modifier
+                        .padding(end = 10.dp)
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("banner_action_button")
+                ) {
+                    Text(
+                        text = banner.actionLabel,
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            color = accent,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
     }

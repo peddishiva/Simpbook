@@ -5,8 +5,10 @@ import com.example.core.data.local.AuditLogEntity
 import com.example.core.data.local.PullPersistenceCoordinator
 import com.example.core.data.local.SimpbookDao
 import com.example.core.data.local.SimpbookSyncPersistenceDao
+import com.example.core.data.local.SimpbookTransactionMutationDao
 import com.example.core.data.local.SyncQueueEntity
 import com.example.core.data.local.TransactionEntity
+import com.example.core.data.local.TransactionPaymentEntity
 import com.shivapeddi.simpbook.core.data.sync.AccountOutboxPayloadV2
 import com.shivapeddi.simpbook.core.data.sync.CorrectionOutboxPayloadV2
 import com.shivapeddi.simpbook.core.data.sync.OutboxPayloadCodec
@@ -20,6 +22,7 @@ import com.shivapeddi.simpbook.core.domain.model.LedgerAccount
 import com.shivapeddi.simpbook.core.domain.model.LedgerTransaction
 import com.shivapeddi.simpbook.core.domain.model.SyncQueueEntry
 import com.shivapeddi.simpbook.core.domain.model.SyncStatus
+import com.shivapeddi.simpbook.core.domain.model.TransactionPayment
 import com.shivapeddi.simpbook.core.domain.model.TransactionType
 import com.shivapeddi.simpbook.core.domain.repository.LedgerRepository
 import com.shivapeddi.simpbook.core.domain.sync.RemotePullGateway
@@ -56,7 +59,8 @@ class LedgerRepositoryImpl(
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val syncPersistenceDao: SimpbookSyncPersistenceDao? = null,
     private val remotePullGateway: RemotePullGateway = UnconfiguredRemotePullGateway(),
-    private val pullPersistenceCoordinator: PullPersistenceCoordinator? = null
+    private val pullPersistenceCoordinator: PullPersistenceCoordinator? = null,
+    private val transactionMutationDao: SimpbookTransactionMutationDao? = null
 ) : LedgerRepository {
 
     override val isPullSyncConfigured: Boolean
@@ -72,6 +76,15 @@ class LedgerRepositoryImpl(
 
     override fun observeAllTransactions(): Flow<List<LedgerTransaction>> =
         dao.observeAllTransactions().map { list -> list.map { it.toDomain() } }
+
+    override fun observeAllTransactionPayments(): Flow<List<TransactionPayment>> =
+        transactionMutationDao?.observeAllTransactionPayments()?.map { list -> list.map { it.toDomain() } }
+            ?: flowOf(emptyList())
+
+    override fun observePaymentsForTransaction(udhaarTransactionId: String): Flow<List<TransactionPayment>> =
+        transactionMutationDao?.observePaymentsForTransaction(udhaarTransactionId)
+            ?.map { list -> list.map { it.toDomain() } }
+            ?: flowOf(emptyList())
 
     override fun observeAuditLogsForAccount(accountId: String): Flow<List<AuditLogEntry>> =
         dao.observeAuditLogsForAccount(accountId).map { list -> list.map { it.toDomain() } }
@@ -293,6 +306,300 @@ class LedgerRepositoryImpl(
             )
 
             Result.success(transaction)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun editTransaction(
+        transactionId: String,
+        newAmountPaise: Long,
+        newItemDescription: String,
+        newTransactionDateEpochMs: Long,
+        editReason: String,
+        newType: TransactionType?
+    ): Result<LedgerTransaction> {
+        return try {
+            val mutationDao = transactionMutationDao
+                ?: return Result.failure(IllegalStateException("Transaction editing DAO is unavailable."))
+
+            val existing = dao.getTransactionById(transactionId)
+                ?: return Result.failure(IllegalArgumentException("Transaction not found."))
+
+            if (existing.isReversedByCorrection) {
+                return Result.failure(
+                    IllegalStateException("Historical reversed entries cannot be edited.")
+                )
+            }
+
+            val account = dao.getAccountById(existing.accountId)?.toDomain()
+                ?: return Result.failure(IllegalArgumentException("Account not found."))
+
+            val resolvedType = newType
+                ?: TransactionType.entries.firstOrNull { it.name == existing.type }
+                ?: TransactionType.CREDIT_GIVEN
+
+            val now = clock()
+            val validation = FinancialCalculator.validateTransaction(
+                account = account,
+                type = resolvedType,
+                amountPaise = newAmountPaise,
+                transactionDateEpochMs = newTransactionDateEpochMs,
+                nowEpochMs = now
+            )
+            if (validation is FinancialCalculator.ValidationResult.Invalid) {
+                return Result.failure(IllegalArgumentException(validation.reason))
+            }
+
+            val activePaidPaise = mutationDao.getActivePaidAmountForTransaction(transactionId)
+            if (activePaidPaise > 0L) {
+                if (resolvedType != TransactionType.CREDIT_GIVEN) {
+                    return Result.failure(
+                        IllegalStateException(
+                            "Cannot change entry type while active payments are recorded on this Udhaar."
+                        )
+                    )
+                }
+                if (newAmountPaise < activePaidPaise) {
+                    val paidText = FinancialCalculator.formatPaiseToInr(activePaidPaise)
+                    return Result.failure(
+                        IllegalArgumentException(
+                            "Amount cannot be lower than already paid amount ($paidText). Undo a payment first."
+                        )
+                    )
+                }
+            }
+
+            val cleanDescription = newItemDescription.trim().ifEmpty { resolvedType.traditionalTerm }
+            val cleanReason = editReason.trim().ifEmpty { "Updated entry details" }
+            val isBackdated = newTransactionDateEpochMs < (now - 12L * 60L * 60L * 1000L)
+
+            val prevAmountText = FinancialCalculator.formatPaiseToInr(existing.amountPaise)
+            val newAmountText = FinancialCalculator.formatPaiseToInr(newAmountPaise)
+            val dateChanged = existing.transactionDateEpochMs != newTransactionDateEpochMs
+            val auditSummary = buildString {
+                append("Edited ${resolvedType.traditionalTerm}: ")
+                append("$prevAmountText -> $newAmountText")
+                if (existing.itemDescription != cleanDescription) {
+                    append(" | Items/Desc: \"${existing.itemDescription}\" -> \"$cleanDescription\"")
+                }
+                if (dateChanged) {
+                    append(" | Date updated")
+                }
+                append(" | Reason: $cleanReason")
+            }
+
+            val auditLog = AuditLogEntity(
+                id = "audit_edit_${UUID.randomUUID()}",
+                accountId = existing.accountId,
+                transactionId = existing.id,
+                actionType = "EDITED",
+                summary = auditSummary,
+                previousAmountPaise = existing.amountPaise,
+                newAmountPaise = newAmountPaise,
+                timestampEpochMs = now
+            )
+
+            // Refresh unsynced PENDING outbox payload if still queued locally; never mutate SYNCED cloud rows.
+            val pendingQueue = mutationDao.getPendingTransactionSyncEntry(existing.id)
+            val updatedPendingPayloadJson = if (pendingQueue != null) {
+                val createdAudit = dao.getAuditLogForTransaction(existing.id)
+                OutboxPayloadCodec.encodeTransaction(
+                    TransactionOutboxPayloadV2(
+                        id = existing.id,
+                        accountId = existing.accountId,
+                        idempotencyKey = existing.idempotencyKey,
+                        type = resolvedType.name,
+                        amountPaise = newAmountPaise,
+                        itemDescription = cleanDescription,
+                        transactionDateEpochMs = newTransactionDateEpochMs,
+                        createdAtEpochMs = existing.createdAtEpochMs,
+                        isBackdated = isBackdated,
+                        auditLogId = createdAudit?.id ?: auditLog.id,
+                        auditSummary = createdAudit?.summary ?: auditLog.summary
+                    )
+                )
+            } else {
+                null
+            }
+
+            val updatedEntity = mutationDao.editTransactionTransactional(
+                transactionId = existing.id,
+                newType = resolvedType.name,
+                newAmountPaise = newAmountPaise,
+                newItemDescription = cleanDescription,
+                newTransactionDateEpochMs = newTransactionDateEpochMs,
+                newIsBackdated = isBackdated,
+                auditLog = auditLog,
+                updatedPendingPayloadJson = updatedPendingPayloadJson,
+                updatedAtEpochMs = now
+            )
+
+            Result.success(updatedEntity.toDomain())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun recordUdhaarPayment(
+        udhaarTransactionId: String,
+        idempotencyKey: String,
+        amountPaise: Long,
+        paidAtEpochMs: Long,
+        note: String
+    ): Result<TransactionPayment> {
+        return try {
+            val mutationDao = transactionMutationDao
+                ?: return Result.failure(IllegalStateException("Payment DAO is unavailable."))
+
+            val cleanKey = idempotencyKey.trim()
+            if (cleanKey.isEmpty()) {
+                return Result.failure(IllegalArgumentException("Payment idempotency key is required."))
+            }
+
+            val existingPayment = mutationDao.getPaymentByIdempotencyKey(cleanKey)
+            if (existingPayment != null) {
+                return Result.success(existingPayment.toDomain())
+            }
+
+            val tx = dao.getTransactionById(udhaarTransactionId)
+                ?: return Result.failure(IllegalArgumentException("Udhaar transaction not found."))
+
+            if (tx.isReversedByCorrection) {
+                return Result.failure(IllegalStateException("Cannot apply payment to a reversed entry."))
+            }
+            if (tx.type != TransactionType.CREDIT_GIVEN.name) {
+                return Result.failure(
+                    IllegalArgumentException("Only customer Udhaar entries can be marked as paid.")
+                )
+            }
+
+            val account = dao.getAccountById(tx.accountId)?.toDomain()
+                ?: return Result.failure(IllegalArgumentException("Account not found."))
+            if (account.accountType != AccountType.CUSTOMER) {
+                return Result.failure(
+                    IllegalArgumentException("Udhaar payments apply only to Customer accounts.")
+                )
+            }
+
+            if (amountPaise <= 0L) {
+                return Result.failure(IllegalArgumentException("Payment amount must be greater than ₹0."))
+            }
+            val now = clock()
+            if (paidAtEpochMs > now + 5 * 60 * 1000L) {
+                return Result.failure(IllegalArgumentException("Payment date cannot be in the future."))
+            }
+            val tenYearsMs = 10L * 365 * 24 * 60 * 60 * 1000L
+            if (paidAtEpochMs < now - tenYearsMs) {
+                return Result.failure(IllegalArgumentException("Payment date cannot be older than 10 years."))
+            }
+
+            val alreadyPaidPaise = mutationDao.getActivePaidAmountForTransaction(udhaarTransactionId)
+            val remainingBeforePaise = tx.amountPaise - alreadyPaidPaise
+            if (remainingBeforePaise <= 0L) {
+                return Result.failure(IllegalStateException("This Udhaar entry is already fully paid."))
+            }
+            if (amountPaise > remainingBeforePaise) {
+                val remText = FinancialCalculator.formatPaiseToInr(remainingBeforePaise)
+                return Result.failure(
+                    IllegalArgumentException("Payment cannot exceed remaining balance ($remText).")
+                )
+            }
+
+            val remainingAfterPaise = remainingBeforePaise - amountPaise
+            val cleanNote = note.trim()
+            val paymentEntity = TransactionPaymentEntity(
+                id = "pay_${UUID.randomUUID()}",
+                udhaarTransactionId = tx.id,
+                accountId = tx.accountId,
+                idempotencyKey = cleanKey,
+                amountPaise = amountPaise,
+                paidAtEpochMs = paidAtEpochMs,
+                createdAtEpochMs = now,
+                note = cleanNote,
+                isUndone = false,
+                undoneAtEpochMs = null,
+                undoReason = null
+            )
+
+            val paidText = FinancialCalculator.formatPaiseToInr(amountPaise)
+            val remAfterText = FinancialCalculator.formatPaiseToInr(remainingAfterPaise)
+            val statusWord = if (remainingAfterPaise == 0L) "Fully Paid" else "Partial Payment"
+            val auditLog = AuditLogEntity(
+                id = "audit_pay_${UUID.randomUUID()}",
+                accountId = tx.accountId,
+                transactionId = tx.id,
+                actionType = "PAYMENT_APPLIED",
+                summary = buildString {
+                    append("$statusWord of $paidText recorded against Udhaar. Remaining: $remAfterText")
+                    if (cleanNote.isNotEmpty()) {
+                        append(" | Note: $cleanNote")
+                    }
+                },
+                previousAmountPaise = remainingBeforePaise,
+                newAmountPaise = remainingAfterPaise,
+                timestampEpochMs = now
+            )
+
+            val persisted = mutationDao.recordUdhaarPaymentTransactional(
+                payment = paymentEntity,
+                auditLog = auditLog
+            )
+            Result.success(persisted.toDomain())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun undoUdhaarPayment(
+        paymentId: String,
+        undoReason: String
+    ): Result<TransactionPayment> {
+        return try {
+            val mutationDao = transactionMutationDao
+                ?: return Result.failure(IllegalStateException("Payment DAO is unavailable."))
+
+            val existing = mutationDao.getPaymentById(paymentId)
+                ?: return Result.failure(IllegalArgumentException("Payment record not found."))
+            if (existing.isUndone) {
+                return Result.failure(IllegalStateException("This payment has already been undone."))
+            }
+
+            val tx = dao.getTransactionById(existing.udhaarTransactionId)
+                ?: return Result.failure(IllegalArgumentException("Linked Udhaar transaction not found."))
+
+            val now = clock()
+            val activePaidBefore = mutationDao.getActivePaidAmountForTransaction(existing.udhaarTransactionId)
+            val remainingBefore = (tx.amountPaise - activePaidBefore).coerceAtLeast(0L)
+            val remainingAfter = (remainingBefore + existing.amountPaise).coerceAtMost(tx.amountPaise)
+            val cleanReason = undoReason.trim().ifEmpty { "Marked unpaid by shopkeeper" }
+
+            val paidText = FinancialCalculator.formatPaiseToInr(existing.amountPaise)
+            val remAfterText = FinancialCalculator.formatPaiseToInr(remainingAfter)
+            val auditLog = AuditLogEntity(
+                id = "audit_undo_pay_${UUID.randomUUID()}",
+                accountId = existing.accountId,
+                transactionId = existing.udhaarTransactionId,
+                actionType = "PAYMENT_UNDONE",
+                summary = "Undid payment of $paidText. Restored remaining balance to $remAfterText. Reason: $cleanReason",
+                previousAmountPaise = remainingBefore,
+                newAmountPaise = remainingAfter,
+                timestampEpochMs = now
+            )
+
+            val undone = mutationDao.undoUdhaarPaymentTransactional(
+                paymentId = paymentId,
+                undoneAtEpochMs = now,
+                undoReason = cleanReason,
+                auditLog = auditLog
+            )
+            Result.success(undone.toDomain())
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {

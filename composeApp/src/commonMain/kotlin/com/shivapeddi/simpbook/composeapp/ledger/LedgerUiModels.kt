@@ -88,6 +88,42 @@ data class DraftLineItem(
     val priceRupeesInput: String = ""
 )
 
+@Immutable
+enum class LedgerThemeMode {
+    LIGHT,
+    DARK
+}
+
+@Immutable
+enum class OfflineVoicePackStatusUi {
+    NOT_DOWNLOADED,
+    DOWNLOADING,
+    INSTALLED,
+    ERROR
+}
+
+@Immutable
+data class OfflineVoicePackUiState(
+    val language: LedgerLanguage,
+    val approxSizeMb: Int,
+    val status: OfflineVoicePackStatusUi = OfflineVoicePackStatusUi.NOT_DOWNLOADED,
+    val progressPercent: Int = 0,
+    val errorMessage: String? = null
+)
+
+@Immutable
+data class TransactionPaymentRecordUi(
+    val id: String,
+    val udhaarTransactionId: String,
+    val amountPaise: Long,
+    val formattedAmount: String,
+    val formattedPaidDate: String,
+    val note: String = "",
+    val isUndone: Boolean = false,
+    val formattedUndoneDate: String? = null,
+    val undoReason: String? = null
+)
+
 /**
  * Presentation model for a single chronological ledger transaction line.
  * All monetary amounts come directly from the deterministic integer-paise domain engine.
@@ -113,7 +149,15 @@ data class TransactionRecordUi(
     val isCorrectionEntry: Boolean,
     val correctionReason: String?,
     val voiceTranscript: String?,
-    val syncStatus: LedgerSyncStatus
+    val syncStatus: LedgerSyncStatus,
+    val transactionDateEpochMs: Long = 0L,
+    val paidAmountPaise: Long = 0L,
+    val formattedPaidAmount: String = "₹0",
+    val remainingBalancePaise: Long = amountPaise,
+    val formattedRemainingBalance: String = formattedAmount,
+    val isFullyPaid: Boolean = false,
+    val isPartiallyPaid: Boolean = false,
+    val payments: List<TransactionPaymentRecordUi> = emptyList()
 )
 
 /**
@@ -156,7 +200,8 @@ data class LedgerSyncItemUi(
     val payloadPreview: String,
     val status: LedgerSyncStatus,
     val statusLabel: String,
-    val statusDetail: String? = null
+    val statusDetail: String? = null,
+    val isReconciled: Boolean = false
 )
 
 @Immutable
@@ -187,7 +232,8 @@ data class VoiceProposalUi(
 data class FeedbackBannerUi(
     val title: String,
     val body: String,
-    val isWarningOrError: Boolean = false
+    val isWarningOrError: Boolean = false,
+    val actionLabel: String? = null
 )
 
 @Immutable
@@ -280,6 +326,20 @@ sealed interface LedgerOverlayUi {
         val accountId: String,
         val transaction: TransactionRecordUi
     ) : LedgerOverlayUi
+    data class EditEntry(
+        val accountId: String,
+        val transaction: TransactionRecordUi
+    ) : LedgerOverlayUi
+    data class RecordPayment(
+        val accountId: String,
+        val transaction: TransactionRecordUi,
+        val defaultPaidAtEpochMs: Long = 0L
+    ) : LedgerOverlayUi
+    data class UndoPayment(
+        val accountId: String,
+        val transaction: TransactionRecordUi,
+        val payment: TransactionPaymentRecordUi
+    ) : LedgerOverlayUi
     data class AuditHistory(
         val accountId: String,
         val accountName: String,
@@ -295,6 +355,8 @@ data class LedgerScreenUiState(
     val isLoading: Boolean = true,
     val shopName: String = "",
     val language: LedgerLanguage = LedgerLanguage.ENGLISH,
+    val themeMode: LedgerThemeMode = LedgerThemeMode.LIGHT,
+    val offlineVoicePacks: List<OfflineVoicePackUiState> = emptyList(),
     val isPinEnabled: Boolean = false,
     val isPinLocked: Boolean = false,
     val isVoiceResponseEnabled: Boolean = true,
@@ -311,7 +373,8 @@ data class LedgerScreenUiState(
     val isDebugBuild: Boolean = false,
     val cloudSyncState: LedgerCloudSyncState = LedgerCloudSyncState.PENDING,
     val isSyncing: Boolean = false,
-    val cloudAccount: CloudAccountUiState = CloudAccountUiState()
+    val cloudAccount: CloudAccountUiState = CloudAccountUiState(),
+    val commandTrayOpenRequestId: Int = 0
 ) {
     val currentPage: LedgerAccountPageUi?
         get() = pages.getOrNull(currentPageIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0)))
@@ -325,10 +388,14 @@ data class LedgerCallbacks(
     val onSelectPage: (Int) -> Unit = {},
     val onJumpToAccount: (String) -> Unit = {},
     val onSelectLanguage: (LedgerLanguage) -> Unit = {},
+    val onSelectThemeMode: (LedgerThemeMode) -> Unit = {},
+    val onDownloadOfflineVoicePack: (LedgerLanguage) -> Unit = {},
+    val onDeleteOfflineVoicePack: (LedgerLanguage) -> Unit = {},
     val onToggleVoiceResponse: (Boolean) -> Unit = {},
     val onOpenOverlay: (LedgerOverlayUi) -> Unit = {},
     val onCloseOverlay: () -> Unit = {},
     val onDismissBanner: () -> Unit = {},
+    val onBannerAction: () -> Unit = {},
     val onDirectorySearchChange: (String) -> Unit = {},
     val onDirectoryFilterChange: (LedgerAccountType?) -> Unit = {},
     val onMicTap: () -> Unit = {},
@@ -366,6 +433,24 @@ data class LedgerCallbacks(
         newDescription: String,
         reason: String
     ) -> Unit = { _, _, _, _, _ -> },
+    val onEditTransaction: (
+        transactionId: String,
+        newType: LedgerTransactionType,
+        newAmountPaise: Long,
+        newDescription: String,
+        newDateEpochMs: Long,
+        editReason: String
+    ) -> Unit = { _, _, _, _, _, _ -> },
+    val onRecordUdhaarPayment: (
+        udhaarTransactionId: String,
+        amountPaise: Long,
+        paidAtEpochMs: Long,
+        note: String
+    ) -> Unit = { _, _, _, _ -> },
+    val onUndoUdhaarPayment: (
+        paymentId: String,
+        undoReason: String
+    ) -> Unit = { _, _ -> },
     val onTriggerSyncNow: () -> Unit = {},
     val onSaveMerchantSettings: (newPin: String, shopName: String) -> Unit = { _, _ -> },
     val onDisablePin: () -> Unit = {},

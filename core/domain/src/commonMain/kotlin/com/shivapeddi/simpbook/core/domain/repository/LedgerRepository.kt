@@ -5,6 +5,7 @@ import com.shivapeddi.simpbook.core.domain.model.AuditLogEntry
 import com.shivapeddi.simpbook.core.domain.model.LedgerAccount
 import com.shivapeddi.simpbook.core.domain.model.LedgerTransaction
 import com.shivapeddi.simpbook.core.domain.model.SyncQueueEntry
+import com.shivapeddi.simpbook.core.domain.model.TransactionPayment
 import com.shivapeddi.simpbook.core.domain.model.TransactionType
 import kotlinx.coroutines.flow.Flow
 
@@ -19,6 +20,12 @@ interface LedgerRepository {
     fun observeTransactionsForAccount(accountId: String): Flow<List<LedgerTransaction>>
 
     fun observeAllTransactions(): Flow<List<LedgerTransaction>>
+
+    fun observeAllTransactionPayments(): Flow<List<TransactionPayment>> =
+        kotlinx.coroutines.flow.flowOf(emptyList())
+
+    fun observePaymentsForTransaction(udhaarTransactionId: String): Flow<List<TransactionPayment>> =
+        kotlinx.coroutines.flow.flowOf(emptyList())
 
     fun observeAuditLogsForAccount(accountId: String): Flow<List<AuditLogEntry>>
 
@@ -58,6 +65,44 @@ interface LedgerRepository {
         isBackdated: Boolean,
         voiceTranscript: String?
     ): Result<LedgerTransaction>
+
+    /**
+     * Atomically updates an existing transaction in place without creating a duplicate row or
+     * striking through the entry, preserves any linked Udhaar payments, and appends an immutable
+     * `EDITED` audit log record capturing original and updated values.
+     */
+    suspend fun editTransaction(
+        transactionId: String,
+        newAmountPaise: Long,
+        newItemDescription: String,
+        newTransactionDateEpochMs: Long,
+        editReason: String,
+        newType: TransactionType? = null
+    ): Result<LedgerTransaction> =
+        Result.failure(UnsupportedOperationException("Transaction editing is not implemented."))
+
+    /**
+     * Atomically records a full or partial payment against an active customer Udhaar (`CREDIT_GIVEN`)
+     * transaction with idempotency protection and an immutable `PAYMENT_APPLIED` audit log entry.
+     */
+    suspend fun recordUdhaarPayment(
+        udhaarTransactionId: String,
+        idempotencyKey: String,
+        amountPaise: Long,
+        paidAtEpochMs: Long,
+        note: String
+    ): Result<TransactionPayment> =
+        Result.failure(UnsupportedOperationException("Udhaar payment recording is not implemented."))
+
+    /**
+     * Atomically reverses a previously recorded Udhaar payment without deleting the payment row,
+     * restoring remaining and customer balances while appending a `PAYMENT_UNDONE` audit entry.
+     */
+    suspend fun undoUdhaarPayment(
+        paymentId: String,
+        undoReason: String
+    ): Result<TransactionPayment> =
+        Result.failure(UnsupportedOperationException("Undo Udhaar payment is not implemented."))
 
     /**
      * Atomically corrects an existing transaction without deleting history:

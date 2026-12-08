@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.shivapeddi.simpbook.core.domain.model.AppLanguage
+import com.shivapeddi.simpbook.core.domain.model.AppThemeMode
 import com.shivapeddi.simpbook.core.domain.security.PinAuthenticator
 import com.shivapeddi.simpbook.core.domain.security.PinCredentialRecord
 import com.shivapeddi.simpbook.core.domain.security.PinCredentialStore
@@ -22,7 +23,9 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.withContext
 
 private val Context.simpbookDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -42,9 +45,16 @@ interface MerchantSecurityController {
     val shopNameFlow: Flow<String>
     val isPinEnabledFlow: Flow<Boolean>
     val isVoiceResponseEnabledFlow: Flow<Boolean>
+    val hasRequestedMicPermissionFlow: Flow<Boolean>
+        get() = flowOf(false)
+    val themeModeFlow: Flow<AppThemeMode>
+        get() = flowOf(AppThemeMode.LIGHT)
+    fun getCachedInitialThemeMode(): AppThemeMode = AppThemeMode.LIGHT
     suspend fun setLanguage(language: AppLanguage)
     suspend fun setShopName(shopName: String)
     suspend fun setVoiceResponseEnabled(enabled: Boolean)
+    suspend fun setThemeMode(mode: AppThemeMode) {}
+    suspend fun markMicPermissionRequested() {}
     suspend fun configurePin(pin: String): Result<Unit>
     suspend fun disablePin()
     suspend fun verifyPinDetailed(enteredPin: String): PinVerificationResult
@@ -64,6 +74,8 @@ class PinSecurityManager(
         private val KEY_LANGUAGE_CODE = stringPreferencesKey("language_code")
         private val KEY_SHOP_NAME = stringPreferencesKey("shop_name")
         private val KEY_VOICE_RESPONSE_ENABLED = booleanPreferencesKey("voice_response_enabled")
+        private val KEY_MIC_PERMISSION_REQUESTED = booleanPreferencesKey("mic_permission_requested")
+        private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
 
         // PIN security keys (v2 Keystore-encrypted PBKDF2 record + persistent lockout metadata)
         private val KEY_PIN_ENABLED = booleanPreferencesKey("pin_enabled")
@@ -75,6 +87,38 @@ class PinSecurityManager(
         // Legacy v1 keys retained read-only strictly for one-time migration on valid unlock, then wiped
         private val KEY_LEGACY_PIN_HASH = stringPreferencesKey("pin_sha256_hash")
         private val KEY_LEGACY_PIN_SALT = stringPreferencesKey("pin_salt")
+
+        // Startup-only cache for initial frame theme before DataStore's first async emission.
+        // DataStore (KEY_THEME_MODE) remains the sole authoritative source of truth.
+        internal const val THEME_STARTUP_CACHE_PREFS = "simpbook_theme_startup_cache"
+        internal const val KEY_CACHED_THEME_MODE = "cached_theme_mode"
+
+        internal fun parseStrictThemeModeOrNull(raw: String?): AppThemeMode? = when (raw?.trim()?.lowercase()) {
+            AppThemeMode.LIGHT.code -> AppThemeMode.LIGHT
+            AppThemeMode.DARK.code -> AppThemeMode.DARK
+            else -> null
+        }
+    }
+
+    private fun readThemeStartupCacheOrNull(): AppThemeMode? = runCatching {
+        val prefs = context.applicationContext.getSharedPreferences(
+            THEME_STARTUP_CACHE_PREFS,
+            Context.MODE_PRIVATE
+        )
+        parseStrictThemeModeOrNull(prefs.getString(KEY_CACHED_THEME_MODE, null))
+    }.getOrNull()
+
+    private fun writeThemeStartupCacheSafely(mode: AppThemeMode) {
+        runCatching {
+            val prefs = context.applicationContext.getSharedPreferences(
+                THEME_STARTUP_CACHE_PREFS,
+                Context.MODE_PRIVATE
+            )
+            val existing = prefs.getString(KEY_CACHED_THEME_MODE, null)
+            if (existing != mode.code) {
+                prefs.edit().putString(KEY_CACHED_THEME_MODE, mode.code).apply()
+            }
+        }
     }
 
     private val credentialStore = object : PinCredentialStore {
@@ -198,6 +242,20 @@ class PinSecurityManager(
         prefs[KEY_VOICE_RESPONSE_ENABLED] ?: true
     }
 
+    override val hasRequestedMicPermissionFlow: Flow<Boolean> = context.simpbookDataStore.data.map { prefs ->
+        prefs[KEY_MIC_PERMISSION_REQUESTED] == true
+    }
+
+    override val themeModeFlow: Flow<AppThemeMode> = context.simpbookDataStore.data
+        .map { prefs -> AppThemeMode.fromCode(prefs[KEY_THEME_MODE]) }
+        .onEach { authoritativeMode ->
+            // Continuously reconcile startup cache to the authoritative DataStore value so stores never diverge.
+            writeThemeStartupCacheSafely(authoritativeMode)
+        }
+
+    override fun getCachedInitialThemeMode(): AppThemeMode =
+        readThemeStartupCacheOrNull() ?: AppThemeMode.LIGHT
+
     override suspend fun setLanguage(language: AppLanguage) {
         context.simpbookDataStore.edit { prefs ->
             prefs[KEY_LANGUAGE_CODE] = language.code
@@ -214,6 +272,20 @@ class PinSecurityManager(
     override suspend fun setVoiceResponseEnabled(enabled: Boolean) {
         context.simpbookDataStore.edit { prefs ->
             prefs[KEY_VOICE_RESPONSE_ENABLED] = enabled
+        }
+    }
+
+    override suspend fun setThemeMode(mode: AppThemeMode) {
+        // DataStore is authoritative: commit to DataStore first, then mirror to startup cache on success.
+        context.simpbookDataStore.edit { prefs ->
+            prefs[KEY_THEME_MODE] = mode.code
+        }
+        writeThemeStartupCacheSafely(mode)
+    }
+
+    override suspend fun markMicPermissionRequested() {
+        context.simpbookDataStore.edit { prefs ->
+            prefs[KEY_MIC_PERMISSION_REQUESTED] = true
         }
     }
 

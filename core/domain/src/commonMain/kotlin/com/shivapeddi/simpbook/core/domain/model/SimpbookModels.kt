@@ -39,6 +39,19 @@ enum class AppLanguage(
 }
 
 /**
+ * User-selectable visual appearance mode persisted in app preferences.
+ */
+enum class AppThemeMode(val code: String) {
+    LIGHT("light"),
+    DARK("dark");
+
+    companion object {
+        fun fromCode(code: String?): AppThemeMode =
+            entries.firstOrNull { it.code.equals(code, ignoreCase = true) } ?: LIGHT
+    }
+}
+
+/**
  * Type of ledger account in the Bahi Khata.
  * Each account gets a dedicated permanent page number.
  */
@@ -169,6 +182,44 @@ data class LedgerTransaction(
     val voiceTranscript: String? = null,
     val syncStatus: SyncStatus = SyncStatus.PENDING
 )
+
+/**
+ * Payment recorded directly against a specific customer Udhaar (`CREDIT_GIVEN`) transaction.
+ * Supports full payments, multiple partial payments, and auditable undo (`isUndone = true`)
+ * without ever deleting history or double-counting balances.
+ */
+data class TransactionPayment(
+    val id: String,
+    val udhaarTransactionId: String,
+    val accountId: String,
+    val idempotencyKey: String,
+    val amountPaise: Long,
+    val paidAtEpochMs: Long,
+    val createdAtEpochMs: Long,
+    val note: String,
+    val isUndone: Boolean = false,
+    val undoneAtEpochMs: Long? = null,
+    val undoReason: String? = null
+)
+
+/**
+ * Deterministic payment settlement summary for a single customer Udhaar transaction.
+ */
+data class UdhaarPaymentSummary(
+    val udhaarTransactionId: String,
+    val originalAmountPaise: Long,
+    val paidAmountPaise: Long,
+    val remainingBalancePaise: Long,
+    val activePaymentCount: Int,
+    val totalPaymentHistoryCount: Int,
+    val payments: List<TransactionPayment>
+) {
+    val isFullyPaid: Boolean
+        get() = originalAmountPaise > 0L && remainingBalancePaise == 0L
+
+    val isPartiallyPaid: Boolean
+        get() = paidAmountPaise > 0L && remainingBalancePaise > 0L
+}
 
 /**
  * Deterministic balance summary calculated exclusively by

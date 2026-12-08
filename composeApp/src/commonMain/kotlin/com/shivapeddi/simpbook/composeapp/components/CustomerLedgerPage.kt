@@ -55,13 +55,14 @@ import com.shivapeddi.simpbook.composeapp.ledger.LedgerLanguage
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerStrings
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerTransactionType
 import com.shivapeddi.simpbook.composeapp.ledger.TransactionItemParser
+import com.shivapeddi.simpbook.composeapp.ledger.TransactionPaymentRecordUi
 import com.shivapeddi.simpbook.composeapp.ledger.TransactionRecordUi
 
 /**
  * Dedicated Apple-inspired Digital Ruled Ledger Page for a single Customer or Supplier.
  *
  * Features:
- * - Clean luminous white ledger sheet with refined architectural hairline rules (no skeuomorphic paper texture).
+ * - Clean luminous ledger sheet with refined architectural hairline rules (no skeuomorphic paper texture).
  * - Customer header with Page identifier, Account Type pill, Customer Name, Phone/Notes, Audit History action,
  *   and prominent tabular Outstanding Balance with understated Credit / Paid inline totals.
  * - Persistent per-customer search bar supporting date, amount, description, product names, and quantities.
@@ -75,7 +76,10 @@ fun CustomerLedgerPage(
     onSearchQueryChange: (String) -> Unit,
     onSearchFocusChange: (Boolean) -> Unit,
     onAddManualEntry: (LedgerTransactionType) -> Unit,
-    onCorrectTransaction: (TransactionRecordUi) -> Unit,
+    onCorrectTransaction: (TransactionRecordUi) -> Unit = {},
+    onEditTransaction: (TransactionRecordUi) -> Unit = onCorrectTransaction,
+    onMarkPaidTransaction: (TransactionRecordUi) -> Unit = {},
+    onUndoPayment: (TransactionRecordUi, TransactionPaymentRecordUi) -> Unit = { _, _ -> },
     onViewAuditHistory: () -> Unit,
     onTapVoice: () -> Unit,
     modifier: Modifier = Modifier
@@ -209,7 +213,9 @@ fun CustomerLedgerPage(
                             onToggleExpand = { recordId ->
                                 expandedTransactionId = if (expandedTransactionId == recordId) null else recordId
                             },
-                            onCorrectTransaction = onCorrectTransaction,
+                            onEditTransaction = onEditTransaction,
+                            onMarkPaidTransaction = onMarkPaidTransaction,
+                            onUndoPayment = onUndoPayment,
                             onTapVoice = onTapVoice,
                             onAddManualEntry = onAddManualEntry
                         )
@@ -289,7 +295,9 @@ private fun LazyListScope.ledgerTransactionItems(
     defaultCreditType: LedgerTransactionType,
     onSearchQueryChange: (String) -> Unit,
     onToggleExpand: (String) -> Unit,
-    onCorrectTransaction: (TransactionRecordUi) -> Unit,
+    onEditTransaction: (TransactionRecordUi) -> Unit,
+    onMarkPaidTransaction: (TransactionRecordUi) -> Unit,
+    onUndoPayment: (TransactionRecordUi, TransactionPaymentRecordUi) -> Unit,
     onTapVoice: () -> Unit,
     onAddManualEntry: (LedgerTransactionType) -> Unit
 ) {
@@ -330,8 +338,11 @@ private fun LazyListScope.ledgerTransactionItems(
                 isExpanded = isExpanded,
                 searchQuery = searchQuery,
                 language = language,
+                accountType = page.accountType,
                 onToggleExpand = { onToggleExpand(record.id) },
-                onCorrectClick = { onCorrectTransaction(record) }
+                onEditClick = { onEditTransaction(record) },
+                onMarkPaidClick = { onMarkPaidTransaction(record) },
+                onUndoPaymentClick = { payment -> onUndoPayment(record, payment) }
             )
         }
 

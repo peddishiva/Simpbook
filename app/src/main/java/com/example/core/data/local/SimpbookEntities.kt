@@ -2,6 +2,7 @@ package com.example.core.data.local
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.shivapeddi.simpbook.core.domain.model.AccountType
@@ -10,6 +11,7 @@ import com.shivapeddi.simpbook.core.domain.model.LedgerAccount
 import com.shivapeddi.simpbook.core.domain.model.LedgerTransaction
 import com.shivapeddi.simpbook.core.domain.model.SyncQueueEntry
 import com.shivapeddi.simpbook.core.domain.model.SyncStatus
+import com.shivapeddi.simpbook.core.domain.model.TransactionPayment
 import com.shivapeddi.simpbook.core.domain.model.TransactionType
 import com.shivapeddi.simpbook.core.domain.sync.SyncMetadata
 
@@ -223,5 +225,78 @@ data class SyncMetadataEntity(
 
     companion object {
         const val SINGLETON_ID = 1
+    }
+}
+
+/**
+ * Room v4 additive entity storing full and partial payments applied to customer Udhaar
+ * (`CREDIT_GIVEN`) transactions. Rows are never silently deleted; reversing a payment marks
+ * `isUndone = true` with audit timestamp and reason.
+ */
+@Entity(
+    tableName = "transaction_payments",
+    foreignKeys = [
+        ForeignKey(
+            entity = TransactionEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["udhaarTransactionId"],
+            onDelete = ForeignKey.RESTRICT,
+            onUpdate = ForeignKey.NO_ACTION
+        ),
+        ForeignKey(
+            entity = AccountEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["accountId"],
+            onDelete = ForeignKey.RESTRICT,
+            onUpdate = ForeignKey.NO_ACTION
+        )
+    ],
+    indices = [
+        Index(value = ["idempotencyKey"], unique = true),
+        Index(value = ["udhaarTransactionId"]),
+        Index(value = ["accountId"])
+    ]
+)
+data class TransactionPaymentEntity(
+    @PrimaryKey val id: String,
+    val udhaarTransactionId: String,
+    val accountId: String,
+    val idempotencyKey: String,
+    val amountPaise: Long,
+    val paidAtEpochMs: Long,
+    val createdAtEpochMs: Long,
+    val note: String,
+    @ColumnInfo(defaultValue = "0") val isUndone: Boolean = false,
+    val undoneAtEpochMs: Long? = null,
+    val undoReason: String? = null
+) {
+    fun toDomain(): TransactionPayment = TransactionPayment(
+        id = id,
+        udhaarTransactionId = udhaarTransactionId,
+        accountId = accountId,
+        idempotencyKey = idempotencyKey,
+        amountPaise = amountPaise,
+        paidAtEpochMs = paidAtEpochMs,
+        createdAtEpochMs = createdAtEpochMs,
+        note = note,
+        isUndone = isUndone,
+        undoneAtEpochMs = undoneAtEpochMs,
+        undoReason = undoReason
+    )
+
+    companion object {
+        fun fromDomain(payment: TransactionPayment): TransactionPaymentEntity = TransactionPaymentEntity(
+            id = payment.id,
+            udhaarTransactionId = payment.udhaarTransactionId,
+            accountId = payment.accountId,
+            idempotencyKey = payment.idempotencyKey,
+            amountPaise = payment.amountPaise,
+            paidAtEpochMs = payment.paidAtEpochMs,
+            createdAtEpochMs = payment.createdAtEpochMs,
+            note = payment.note,
+            isUndone = payment.isUndone,
+            undoneAtEpochMs = payment.undoneAtEpochMs,
+            undoReason = payment.undoReason
+        )
     }
 }

@@ -49,10 +49,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.shivapeddi.simpbook.composeapp.design.SimpbookDesign
 import com.shivapeddi.simpbook.composeapp.design.SimpbookIcons
+import com.shivapeddi.simpbook.composeapp.ledger.LedgerAccountType
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerLanguage
 import com.shivapeddi.simpbook.composeapp.ledger.LedgerStrings
+import com.shivapeddi.simpbook.composeapp.ledger.LedgerTransactionType
 import com.shivapeddi.simpbook.composeapp.ledger.TransactionItemParser
 import com.shivapeddi.simpbook.composeapp.ledger.TransactionLineItem
+import com.shivapeddi.simpbook.composeapp.ledger.TransactionPaymentRecordUi
 import com.shivapeddi.simpbook.composeapp.ledger.TransactionRecordUi
 
 private const val INITIAL_VISIBLE_ITEM_BATCH = 10
@@ -61,10 +64,13 @@ private const val INITIAL_VISIBLE_ITEM_BATCH = 10
  * Digital Ruled Ledger Transaction Line.
  *
  * - Collapsed: Occupies one clean ruled line with Date FIRST -> Semantic Credit/Payment indicator
- *   + Amount -> Description (e.g., `02 Dec 2026  •  ₹599  •  Groceries · 23 items`) + rotating chevron.
- * - Expanded: Smoothly reveals complete metadata, numbered itemized product list supporting
- *   20, 30+ items cleanly without clutter, transaction total, running balance, and audit correction.
- * - Strong yet refined horizontal divider separates every record.
+ *   + Amount -> Description (e.g., `02 Dec 2026  •  ₹599  •  Groceries · 23 items`) + optional
+ *   Paid/Partial badge + rotating chevron.
+ * - Strike-through is shown ONLY when fully paid (`isFullyPaid`) or superseded by historical
+ *   correction (`isReversedByCorrection`) — never on in-place edits or partial payments.
+ * - Expanded: Smoothly reveals complete metadata, numbered itemized product list, payment summary
+ *   & payment history with Undo Paid (Customer Udhaar), transaction total, running balance, and
+ *   Edit / Paid actions.
  */
 @Composable
 fun ExpandableTransactionRow(
@@ -73,7 +79,11 @@ fun ExpandableTransactionRow(
     searchQuery: String,
     language: LedgerLanguage,
     onToggleExpand: () -> Unit,
-    onCorrectClick: () -> Unit,
+    onCorrectClick: () -> Unit = {},
+    accountType: LedgerAccountType = LedgerAccountType.CUSTOMER,
+    onEditClick: () -> Unit = onCorrectClick,
+    onMarkPaidClick: () -> Unit = {},
+    onUndoPaymentClick: (TransactionPaymentRecordUi) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = SimpbookDesign.colors
@@ -81,20 +91,25 @@ fun ExpandableTransactionRow(
     val haptics = LocalHapticFeedback.current
 
     val isReversed = record.isReversedByCorrection
+    val isCustomerUdhaar = accountType == LedgerAccountType.CUSTOMER &&
+        record.type == LedgerTransactionType.CREDIT_GIVEN
+    val isFullyPaidUdhaar = isCustomerUdhaar && record.isFullyPaid && !isReversed
+    val isPartiallyPaidUdhaar = isCustomerUdhaar && record.isPartiallyPaid && !isReversed
+    val isStruckThrough = isReversed || isFullyPaidUdhaar
     val isAddition = record.type.increasesBalance
 
     val semanticInk = when {
-        isReversed -> colors.inkTertiary
+        isStruckThrough -> colors.inkTertiary
         isAddition -> colors.creditInk
         else -> colors.paymentInk
     }
     val semanticSoftBg = when {
-        isReversed -> colors.searchFieldSurface
+        isStruckThrough -> colors.searchFieldSurface
         isAddition -> colors.creditSoftBg
         else -> colors.paymentSoftBg
     }
     val semanticBorder = when {
-        isReversed -> colors.ruleHairline
+        isStruckThrough -> colors.ruleHairline
         isAddition -> colors.creditBorder
         else -> colors.paymentBorder
     }
@@ -113,7 +128,7 @@ fun ExpandableTransactionRow(
         else TransactionItemParser.matchingItems(record, searchQuery)
     }
 
-    val textDecoration = if (isReversed) TextDecoration.LineThrough else TextDecoration.None
+    val textDecoration = if (isStruckThrough) TextDecoration.LineThrough else TextDecoration.None
 
     Column(
         modifier = modifier
@@ -241,7 +256,7 @@ fun ExpandableTransactionRow(
                             text = record.collapsedDescription,
                             query = searchQuery,
                             style = MaterialTheme.typography.bodyMedium.copy(
-                                color = if (isReversed) colors.inkTertiary else colors.inkPrimary,
+                                color = if (isStruckThrough) colors.inkTertiary else colors.inkPrimary,
                                 fontWeight = if (isExpanded) FontWeight.Medium else FontWeight.Normal,
                                 textDecoration = textDecoration
                             ),
@@ -260,6 +275,36 @@ fun ExpandableTransactionRow(
                                 .size(16.dp)
                                 .rotate(chevronRotation)
                         )
+                    }
+                }
+
+                // Compact Paid / Partial Paid status chip on Customer Udhaar rows
+                if (isFullyPaidUdhaar || isPartiallyPaidUdhaar) {
+                    Spacer(modifier = Modifier.height(5.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (isFullyPaidUdhaar) {
+                            StatusMiniChip(
+                                label = LedgerStrings.paidBadgeLabel(language),
+                                textColor = colors.paymentInk,
+                                bgColor = colors.paymentSoftBg,
+                                borderColor = colors.paymentBorder,
+                                modifier = Modifier.testTag("paid_badge_${record.id}")
+                            )
+                        } else if (isPartiallyPaidUdhaar) {
+                            StatusMiniChip(
+                                label = LedgerStrings.partialPaidBadgeLabel(
+                                    formattedRemaining = record.formattedRemainingBalance,
+                                    language = language
+                                ),
+                                textColor = colors.warningInk,
+                                bgColor = colors.warningSoftBg,
+                                borderColor = colors.warningBorder,
+                                modifier = Modifier.testTag("partial_paid_badge_${record.id}")
+                            )
+                        }
                     }
                 }
 
@@ -305,12 +350,15 @@ fun ExpandableTransactionRow(
         ) {
             ExpandedTransactionDetailContent(
                 record = record,
+                accountType = accountType,
                 searchQuery = searchQuery,
                 language = language,
                 semanticInk = semanticInk,
                 semanticSoftBg = semanticSoftBg,
                 semanticBorder = semanticBorder,
-                onCorrectClick = onCorrectClick
+                onEditClick = onEditClick,
+                onMarkPaidClick = onMarkPaidClick,
+                onUndoPaymentClick = onUndoPaymentClick
             )
         }
 
@@ -326,12 +374,15 @@ fun ExpandableTransactionRow(
 @Composable
 private fun ExpandedTransactionDetailContent(
     record: TransactionRecordUi,
+    accountType: LedgerAccountType,
     searchQuery: String,
     language: LedgerLanguage,
     semanticInk: androidx.compose.ui.graphics.Color,
     semanticSoftBg: androidx.compose.ui.graphics.Color,
     semanticBorder: androidx.compose.ui.graphics.Color,
-    onCorrectClick: () -> Unit
+    onEditClick: () -> Unit,
+    onMarkPaidClick: () -> Unit,
+    onUndoPaymentClick: (TransactionPaymentRecordUi) -> Unit
 ) {
     val colors = SimpbookDesign.colors
     val fonts = SimpbookDesign.fonts
@@ -492,15 +543,26 @@ private fun ExpandedTransactionDetailContent(
             )
         }
 
+        // Customer Udhaar Payment Summary & History (strictly Customer CREDIT_GIVEN only)
+        val isCustomerUdhaar = accountType == LedgerAccountType.CUSTOMER &&
+            record.type == LedgerTransactionType.CREDIT_GIVEN
+        if (isCustomerUdhaar && (record.paidAmountPaise > 0L || record.payments.isNotEmpty())) {
+            Spacer(modifier = Modifier.height(10.dp))
+            UdhaarPaymentSummaryAndHistory(
+                record = record,
+                language = language,
+                onUndoPaymentClick = onUndoPaymentClick
+            )
+        }
+
         Spacer(modifier = Modifier.height(12.dp))
         HorizontalDivider(thickness = 0.75.dp, color = colors.ruleHairline)
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Footer: Transaction Total + Running Balance + Audit Correct Action
-        Row(
+        // Footer: Transaction Total + Running Balance + Edit / Paid Actions
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Column {
                 Text(
@@ -533,36 +595,254 @@ private fun ExpandedTransactionDetailContent(
                 }
             }
 
-            // Correction entries cannot be corrected a second time (matches repository rule).
-            if (!record.isReversedByCorrection && !record.isCorrectionEntry) {
-                Surface(
-                    color = colors.ledgerSurface,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, colors.recordDivider),
-                    modifier = Modifier
-                        .defaultMinSize(minHeight = 40.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { onCorrectClick() }
-                        .testTag("correct_transaction_button_${record.id}")
+            val canEdit = !record.isReversedByCorrection
+            val canMarkPaid = isCustomerUdhaar &&
+                !record.isReversedByCorrection &&
+                record.remainingBalancePaise > 0L
+
+            if (canEdit || canMarkPaid) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
+                    if (canEdit) {
+                        Surface(
+                            color = colors.ledgerSurface,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, colors.recordDivider),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 44.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onEditClick() }
+                                .testTag("edit_transaction_button_${record.id}")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = SimpbookIcons.Edit,
+                                    contentDescription = LedgerStrings.editEntryLabel(language),
+                                    tint = colors.inkSecondary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = LedgerStrings.editEntryLabel(language),
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        color = colors.inkPrimary,
+                                        fontSize = 12.5.sp
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    if (canMarkPaid) {
+                        Surface(
+                            color = colors.paymentSoftBg,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, colors.paymentBorder),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 44.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onMarkPaidClick() }
+                                .testTag("mark_paid_button_${record.id}")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = SimpbookIcons.Check,
+                                    contentDescription = LedgerStrings.markPaidLabel(language),
+                                    tint = colors.paymentInk,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = LedgerStrings.markPaidLabel(language),
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        color = colors.paymentInk,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UdhaarPaymentSummaryAndHistory(
+    record: TransactionRecordUi,
+    language: LedgerLanguage,
+    onUndoPaymentClick: (TransactionPaymentRecordUi) -> Unit
+) {
+    val colors = SimpbookDesign.colors
+    val fonts = SimpbookDesign.fonts
+
+    Surface(
+        color = colors.ledgerSurface,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, colors.ruleHairline),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("payment_summary_${record.id}")
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column {
+                    Text(
+                        text = LedgerStrings.originalAmountLabel(language),
+                        style = MaterialTheme.typography.labelSmall.copy(color = colors.inkTertiary)
+                    )
+                    Text(
+                        text = record.formattedAmount,
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontFamily = fonts.numeric,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.inkPrimary
+                        )
+                    )
+                }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = LedgerStrings.amountPaidLabel(language),
+                        style = MaterialTheme.typography.labelSmall.copy(color = colors.inkTertiary)
+                    )
+                    Text(
+                        text = record.formattedPaidAmount,
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontFamily = fonts.numeric,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.paymentInk
+                        )
+                    )
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        text = LedgerStrings.remainingBalanceLabel(language),
+                        style = MaterialTheme.typography.labelSmall.copy(color = colors.inkTertiary)
+                    )
+                    Text(
+                        text = record.formattedRemainingBalance,
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontFamily = fonts.numeric,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (record.remainingBalancePaise == 0L) colors.paymentInk else colors.creditInk
+                        )
+                    )
+                }
+            }
+
+            if (record.payments.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                HorizontalDivider(thickness = 0.75.dp, color = colors.ruleHairline)
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = LedgerStrings.paymentHistoryTitle(language),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        color = colors.inkTertiary,
+                        fontWeight = FontWeight.SemiBold
+                    ),
+                    modifier = Modifier.testTag("payment_history_${record.id}")
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                record.payments.forEachIndexed { idx, payment ->
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 5.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = SimpbookIcons.Edit,
-                            contentDescription = "Correct transaction",
-                            tint = colors.inkSecondary,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = LedgerStrings.correctEntryLabel(language),
-                            style = MaterialTheme.typography.labelLarge.copy(
-                                color = colors.inkPrimary,
-                                fontSize = 12.5.sp
-                            )
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = payment.formattedAmount,
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontFamily = fonts.numeric,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (payment.isUndone) colors.inkTertiary else colors.paymentInk,
+                                        textDecoration = if (payment.isUndone) TextDecoration.LineThrough else TextDecoration.None
+                                    )
+                                )
+                                Text(
+                                    text = "· ${payment.formattedPaidDate}",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = fonts.numeric,
+                                        color = colors.inkSecondary
+                                    )
+                                )
+                                if (payment.isUndone) {
+                                    StatusMiniChip(
+                                        label = LedgerStrings.undoneBadgeLabel(language),
+                                        textColor = colors.warningInk,
+                                        bgColor = colors.warningSoftBg,
+                                        borderColor = colors.warningBorder,
+                                        modifier = Modifier.testTag("payment_undone_badge_${payment.id}")
+                                    )
+                                }
+                            }
+                            if (payment.note.isNotBlank()) {
+                                Text(
+                                    text = payment.note,
+                                    style = MaterialTheme.typography.labelSmall.copy(color = colors.inkSecondary),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (payment.isUndone && !payment.undoReason.isNullOrBlank()) {
+                                Text(
+                                    text = payment.undoReason,
+                                    style = MaterialTheme.typography.labelSmall.copy(color = colors.warningInk),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        if (!payment.isUndone) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Surface(
+                                color = colors.warningSoftBg,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(0.75.dp, colors.warningBorder),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 36.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { onUndoPaymentClick(payment) }
+                                    .testTag("undo_payment_button_${payment.id}")
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = LedgerStrings.undoPaidLabel(language),
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = colors.warningInk,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (idx < record.payments.lastIndex) {
+                        HorizontalDivider(thickness = 0.5.dp, color = colors.ruleHairline)
                     }
                 }
             }
@@ -705,12 +985,14 @@ private fun StatusMiniChip(
     label: String,
     textColor: androidx.compose.ui.graphics.Color,
     bgColor: androidx.compose.ui.graphics.Color,
-    borderColor: androidx.compose.ui.graphics.Color
+    borderColor: androidx.compose.ui.graphics.Color,
+    modifier: Modifier = Modifier
 ) {
     Surface(
         color = bgColor,
         shape = RoundedCornerShape(6.dp),
-        border = BorderStroke(0.75.dp, borderColor)
+        border = BorderStroke(0.75.dp, borderColor),
+        modifier = modifier
     ) {
         Text(
             text = label,

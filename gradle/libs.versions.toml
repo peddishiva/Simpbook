@@ -45,6 +45,8 @@ composeMaterial3 = "1.9.0"
 sqliteBundled = "2.5.0"
 kotlinxSerializationJson = "1.8.0"
 ktor = "3.1.1"
+voskAndroid = "0.3.75"
+jna = "5.14.0"
 
 
 [libraries]
@@ -114,6 +116,8 @@ firebase-auth = { group = "com.google.firebase", name = "firebase-auth" }
 androidx-credentials = { group = "androidx.credentials", name = "credentials", version.ref = "credentials" }
 androidx-credentials-play-services = { group = "androidx.credentials", name = "credentials-play-services-auth", version.ref = "credentials" }
 googleid = { group = "com.google.android.libraries.identity.googleid", name = "googleid", version.ref = "googleid" }
+vosk-android = { group = "com.alphacephei", name = "vosk-android", version.ref = "voskAndroid" }
+jna-aar = { group = "net.java.dev.jna", name = "jna", version.ref = "jna" }
 
 
 [plugins]
